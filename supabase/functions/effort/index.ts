@@ -5,15 +5,21 @@
 //   POST /squad_create                 make a squad and join it
 //   POST /leave                        leave your squad
 //   GET  /log?t=TOKEN&steps=8421       log today's steps (iPhone Shortcut; typed-in steps are refused)
+//   GET  /days?t=TOKEN&d=2026-12-27=5781_2026-12-26=8216   several days at once (iPhone Shortcut); POST { token, days, info } from
+//                                      the Android app. Every sync resends recent days, so a missed one heals itself
 //   POST /hc?t=TOKEN                   HC Webhook (Android Health Connect) payload
 //   GET  /scroll?t=TOKEN&ev=open|close   short-video app opened/closed (Shortcut / MacroDroid automation)
 //   GET  /scroll?t=TOKEN&minutes=42      the day's scroll minutes in one go (Tasker)
 //   POST /scroll_minutes               typed-in scroll minutes from Screen Time / Digital Wellbeing
 //   POST /me | /update_me              read / edit your own profile
 //   POST /owner                        app owner: read and edit any player's data (owner key in app_config)
+//   POST /fitness, /body, /body_delete, /health, /health_consent   private fitness data, see fitness.ts
+//   POST /camp, /camp_act, /camp_raid, /camp_view, /camp_seen, /camp_night   Last Light, see camp_api.ts
 //   POST /game, /tax_start, /tax_finish, /raid_join, /raid_sync, /raid_finish, /buy, /upgrade, /equip: the game, see game_api.ts
 import { createClient } from "npm:@supabase/supabase-js@2.45.4";
-import { gameRoute } from "./game_api.ts";
+import { gameRoute, runNights } from "./game_api.ts";
+import { fitnessRoute } from "./fitness.ts";
+import { cleanInfo, parseDays, shouldSave, wholeDays } from "./sync.ts";
 
 const db = createClient(
   Deno.env.get("SUPABASE_URL")!,
@@ -39,6 +45,10 @@ function randomString(len: number, chars = CODE_CHARS + "abcdefghijkmnpqrstuvwxy
   return Array.from(bytes, (b) => chars[b % chars.length]).join("");
 }
 
+function thisMonday() {
+  const d = new Date(localDate(new Date(), "Europe/London") + "T12:00:00Z");
+  return new Date(+d - ((d.getUTCDay() + 6) % 7) * 86400000).toISOString().slice(0, 10);
+}
 function localDate(d: Date, tz: string) {
   try {
     return new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
@@ -86,7 +96,9 @@ function appKey(raw: unknown) {
 
 async function playerByToken(token: unknown) {
   if (typeof token !== "string" || !token) return null;
-  const { data } = await db.from("players").select("*").eq("token", token).maybeSingle();
+  const { data, error } = await db.from("players").select("*").eq("token", token).maybeSingle();
+  // A failed lookup isn't an unknown account: a 401 signs the phone out and stops its background sync for good.
+  if (error) throw error;
   return data;
 }
 
@@ -103,6 +115,8 @@ function publicGroup(g: Record<string, unknown>) {
 
 const PUBLIC_PLAYER_COLS = "id,name,emoji,color,platform,daily_goal,steps_synced_at,steps_source,scroll_synced_at,scroll_source,created_at,character,equipped";
 
+// What height and weight did to a player's class (fitness.ts) stays between them and the server.
+const noLean = (p: Record<string, any>) => { if (!p?.character?.lean) return p; const { lean: _lean, ...character } = p.character; return { ...p, character }; };
 // Quiz answers that draw the player's walker. Only known keys, short values.
 const CHARACTER_KEYS = ["time", "pace", "land", "carry", "creature", "morning", "laugh", "hat", "hue", "month", "number", "word"];
 function cleanCharacter(c: unknown) {
@@ -151,22 +165,20 @@ async function dataFor(ids: string[], sinceDays: number) {
   };
 }
 
-// A day's steps only ever go up. Phones can briefly report less while their health app rewrites its records, and
-// a lower number arriving late mustn't undo steps already counted. Two exceptions: the owner's corrections, and the
-// Effort app's Health Connect count ("android-hc") replacing what an older version of the app sent ("android-app"),
-// which mixed in the phone's raw step sensor and ran a little high. Once a day has a Health Connect count, an older
-// app can't overwrite it.
-async function saveDay(playerId: string, day: string, steps: number, source: string) {
+// Saves a day's steps if they should replace what's there (see shouldSave in sync.ts: days only go up, bar corrections).
+async function saveDay(playerId: string, day: string, steps: number, source: string, tz?: string) {
   if (source !== "admin") {
-    const { data: old } = await db.from("daily_steps").select("steps,source").eq("player_id", playerId).eq("day", day).maybeSingle();
-    if (old) {
-      if (old.source === "android-hc" && source === "android-app") return;
-      const replaces = source === "android-hc" && old.source === "android-app";
-      if (!replaces && steps <= old.steps) return;
-    }
+    const { data: old, error } = await db.from("daily_steps").select("steps,source").eq("player_id", playerId).eq("day", day).maybeSingle();
+    if (error) throw error;
+    if (!shouldSave(old, steps, source, { over: !!tz && day < localDate(new Date(), tz) })) return;
   }
+  await putDays(playerId, [{ day, steps }], source);
+}
+async function putDays(playerId: string, days: { day: string; steps: number }[], source: string) {
+  if (!days.length) return;
+  const updated_at = new Date().toISOString();
   const { error } = await db.from("daily_steps").upsert(
-    { player_id: playerId, day, steps, source, updated_at: new Date().toISOString() },
+    days.map(({ day, steps }) => ({ player_id: playerId, day, steps, source, updated_at })),
     { onConflict: "player_id,day" },
   );
   if (error) throw error;
@@ -191,7 +203,7 @@ async function handleHealthConnect(player: Record<string, any>, body: Record<str
     if (+end - +start >= 20 * 3600_000) {
       const day = localDate(new Date((+start + +end) / 2), tz);
       if (!dayIsSane(day, tz)) continue;
-      await saveDay(player.id, day, count, "health-connect");
+      await saveDay(player.id, day, count, "health-connect", tz);
       dailyDays.add(day);
     } else {
       const day = localDate(start, tz);
@@ -210,7 +222,7 @@ async function handleHealthConnect(player: Record<string, any>, body: Record<str
     if (existing?.source === "health-connect") continue; // a de-duplicated daily total beats our own sum
     const { data: chunks } = await db.from("step_chunks").select("count").eq("player_id", player.id).eq("day", day);
     const total = Math.min(200000, (chunks ?? []).reduce((s, c) => s + c.count, 0));
-    await saveDay(player.id, day, total, "health-connect-raw");
+    await saveDay(player.id, day, total, "health-connect-raw", tz);
   }
 
   await touchSteps(player.id, "android", tz !== player.tz ? { tz } : {});
@@ -237,14 +249,15 @@ async function ownerAction(op: string, body: Record<string, any>) {
         db.from("groups").select("id,code,name,created_at,tier,test_until").order("created_at"),
         db.from("memberships").select("player_id,group_id"),
       ]);
-      return json({ ok: true, players: pl.data ?? [], groups: gr.data ?? [], memberships: mem.data ?? [] });
+      return json({ ok: true, players: (pl.data ?? []).map(noLean), groups: gr.data ?? [], memberships: mem.data ?? [] });
     }
     case "player": {
       const { data: player } = await db.from("players").select("*").eq("id", body.id).maybeSingle();
       if (!player) return fail("No such player", 404);
       const days = Math.min(730, Math.max(7, Number(body.days) || 120));
       const [groups, data] = await Promise.all([playerGroups(player.id), dataFor([player.id], days)]);
-      return json({ ok: true, player, groups, ...data });
+      const { lean_at: _at, ...rest } = noLean(player);
+      return json({ ok: true, player: rest, groups, ...data });
     }
     case "save_player": {
       const patch: Record<string, unknown> = {};
@@ -345,7 +358,7 @@ Deno.serve(async (req) => {
         const g = await groupByCode(q.get("code"));
         if (!g) return fail("No group with that code", 404);
         const { data: mem } = await db.from("memberships").select(`team, joined_at, players(${PUBLIC_PLAYER_COLS})`).eq("group_id", g.id).order("joined_at");
-        const players = (mem ?? []).map((m: any) => ({ ...m.players, team: m.team, joined_at: m.joined_at }));
+        const players = (mem ?? []).map((m: any) => ({ ...noLean(m.players), team: m.team, joined_at: m.joined_at }));
         return json({ ok: true, group: publicGroup(g), players });
       }
 
@@ -385,7 +398,9 @@ Deno.serve(async (req) => {
         if (!player) return fail("Unknown token", 401);
         const name = clip(body.name, 40);
         if (!name) return fail("Give your squad a name");
-        const { data: g, error } = await db.from("groups").insert({ name, code: randomString(6, CODE_CHARS), admin_key: randomString(10) }).select().single();
+        // Someone who's already got a camp keeps playing with it: their new squad starts on Last Light too.
+        const { data: camp } = await db.from("camps").select("player_id").eq("player_id", player.id).maybeSingle();
+        const { data: g, error } = await db.from("groups").insert({ name, code: randomString(6, CODE_CHARS), admin_key: randomString(10), ...(camp ? { camp_from: thisMonday() } : {}) }).select().single();
         if (error) throw error;
         await db.from("memberships").delete().eq("player_id", player.id);
         const { error: e2 } = await db.from("memberships").insert({ player_id: player.id, group_id: g.id });
@@ -411,10 +426,34 @@ Deno.serve(async (req) => {
         const source = clip(q.get("src") ?? body.source, 20) || "shortcut";
         // Steps only come from a phone's step counter now, never typed in.
         if (source === "manual") return fail("Steps can't be typed in. Set up sync in Me → Steps.", 403);
-        await saveDay(player.id, day, steps, source);
+        await saveDay(player.id, day, steps, source, player.tz);
         await touchSteps(player.id, source);
         const msg = `✅ ${steps.toLocaleString("en-GB")} steps logged for ${prettyDay(day)}`;
         return req.method === "GET" ? text(msg) : json({ ok: true, day, steps, message: msg });
+      }
+
+      case "days": {
+        const player = await playerByToken(q.get("t") ?? body.token);
+        if (!player) return fail("Unknown sync link", 401);
+        const source = req.method === "GET" ? "ios-days" : "android-hc";
+        const today = localDate(new Date(), player.tz);
+        const days = parseDays(q.get("d") ?? body.days).filter((d) => dayIsSane(d.day, player.tz));
+        const info = cleanInfo(body.info);
+        if (!days.length) {
+          // The phone got through but had nothing to send (a locked iPhone can't read Health): not a sync.
+          if (info) await db.from("players").update({ sync_info: { ...info, at: new Date().toISOString() } }).eq("id", player.id);
+          return req.method === "GET" ? text("⚠️ No steps came through. Unlock your phone and run it again.", 422) : json({ ok: true, saved: [], days: 0 });
+        }
+        const { data: rows, error } = await db.from("daily_steps").select("day,steps,source").eq("player_id", player.id).gte("day", days[0].day).lte("day", days[days.length - 1].day);
+        if (error) throw error;
+        const old = Object.fromEntries((rows ?? []).map((r) => [r.day, r])), whole = wholeDays(days, today, source);
+        const save = days.filter((d) => shouldSave(old[d.day], d.steps, source, { whole: whole.has(d.day), over: d.day < today }));
+        await putDays(player.id, save, source);
+        await touchSteps(player.id, source, info ? { sync_info: { ...info, at: new Date().toISOString() } } : {});
+        const now = days.find((d) => d.day === today);
+        return req.method === "GET"
+          ? text(`✅ ${days.length} ${days.length === 1 ? "day" : "days"} synced${now ? ` · ${now.steps.toLocaleString("en-GB")} steps today` : ""}`)
+          : json({ ok: true, saved: save.map((d) => d.day), days: days.length });
       }
 
       case "hc": {
@@ -479,7 +518,8 @@ Deno.serve(async (req) => {
         if (PLATFORMS.includes(body.platform)) patch.platform = body.platform;
         if (typeof body.is_public === "boolean") patch.is_public = body.is_public;
         if (tzOf(body.tz)) patch.tz = tzOf(body.tz);
-        if ("character" in body) patch.character = cleanCharacter(body.character);
+        // Their class lean comes from height and weight (fitness.ts): new answers keep it, and a phone can't set it.
+        if ("character" in body) { const c = cleanCharacter(body.character); patch.character = c && player.character?.lean ? { ...c, lean: player.character.lean } : c; }
         if ("equipped" in body) patch.equipped = typeof body.equipped === "string" && /^[a-z-]{2,20}$/.test(body.equipped) ? body.equipped : null;
         if (body.code && "team" in body) {
           const g = await groupByCode(body.code);
@@ -496,8 +536,14 @@ Deno.serve(async (req) => {
         return await ownerAction(String(body.op ?? ""), body);
       }
 
+      case "camp_night": {
+        const { data: cfg } = await db.from("app_config").select("value").eq("key", "cron_key").maybeSingle();
+        if (!cfg?.value || req.headers.get("x-cron-key") !== cfg.value) return fail("Not allowed", 403);
+        return json({ ok: true, ...(await runNights(db)) });
+      }
+
       default: {
-        const res = action ? await gameRoute(action, body, { db, json, fail, playerByToken }) : null;
+        const res = action ? await fitnessRoute(action, body, { db, json, fail, playerByToken, dayIsSane }) ?? await gameRoute(action, body, { db, json, fail, playerByToken }) : null;
         return res ?? fail("Unknown endpoint", 404);
       }
     }

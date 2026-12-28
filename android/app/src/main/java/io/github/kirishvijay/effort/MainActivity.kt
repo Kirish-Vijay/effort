@@ -6,6 +6,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
+import android.provider.Settings
 import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -40,6 +42,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var web: WebView
     private var health = "none"     // ok | update (Health Connect needs installing) | none
     private var stepsOn = false
+    private var background = false
+    private var healthGroups = Health.GROUPS.mapValues { false } // which kinds of health reading are fully allowed
+    private var askedHealth: String? = null
+    private var askedHealthAt = 0L
     private var lastError: String? = null
     private val credentials by lazy { CredentialManager.create(this) }
     // Live steps while the app's open: read every 10 seconds, shown at once, sent at most every 15.
@@ -53,6 +59,20 @@ class MainActivity : ComponentActivity() {
             stepsOn = Sync.STEPS in granted
             sync()
             askMotionOnce()
+        }
+    // One kind of health reading at a time. After two refusals Android stops showing its box and answers at once, so
+    // an answer too quick for a person means the only way left is Health Connect's own settings.
+    private val askHealth: ActivityResultLauncher<Set<String>> =
+        registerForActivityResult(PermissionController.createRequestPermissionResultContract()) { _: Set<String> ->
+            val group = askedHealth
+            val unseen = askedHealth != null && SystemClock.elapsedRealtime() - askedHealthAt < 1000
+            askedHealth = null
+            lifecycleScope.launch {
+                healthGroups = Health.groups(this@MainActivity)
+                pushStatus()
+                if (unseen && healthGroups[group] == false) openHealthSettings()
+                syncHealth(force = true)
+            }
         }
     // The phone's own step counter, which keeps the count moving between Health Connect's updates.
     private val askMotion: ActivityResultLauncher<String> =
@@ -158,8 +178,9 @@ class MainActivity : ComponentActivity() {
 
     private suspend fun postLive(force: Boolean = false) {
         val n = live.steps
+        val day = live.day
         if (n < 0 || n == postedSteps || (!force && System.currentTimeMillis() - postedAt < 15_000)) return
-        try { Sync.logToday(this, n); postedSteps = n; postedAt = System.currentTimeMillis() } catch (e: Exception) { /* next time */ }
+        try { Sync.logLive(this, day, n); postedSteps = n; postedAt = System.currentTimeMillis() } catch (e: Exception) { /* next time */ }
     }
 
     // Asked once, after steps are connected; saying no just means the count moves when Health Connect updates.
@@ -183,7 +204,20 @@ class MainActivity : ComponentActivity() {
         try { startActivity(Intent(Intent.ACTION_VIEW, u)) } catch (e: Exception) { /* nothing can open it */ }
     }
 
-    private fun sync() {
+    private fun openHealthConnectPage() = openOutside(Uri.parse("market://details?id=com.google.android.apps.healthdata&url=healthconnect%3A%2F%2Fonboarding"))
+
+    private fun openHealthSettings() {
+        try { startActivity(Intent(HealthConnectClient.ACTION_HEALTH_CONNECT_SETTINGS)) } catch (e: Exception) { /* not on this phone */ }
+    }
+
+    // The server can turn health readings off, so the page hears about it if that changed.
+    private suspend fun syncHealth(force: Boolean) {
+        val was = Health.on(this)
+        Health.sync(this, force)
+        if (Health.on(this) != was) pushStatus()
+    }
+
+    private fun sync(force: Boolean = false) {
         lifecycleScope.launch {
             health = when (HealthConnectClient.getSdkStatus(this@MainActivity)) {
                 HealthConnectClient.SDK_AVAILABLE -> "ok"
@@ -191,13 +225,17 @@ class MainActivity : ComponentActivity() {
                 else -> "none"
             }
             stepsOn = health == "ok" && Sync.stepsAllowed(this@MainActivity)
+            background = stepsOn && Sync.backgroundAllowed(this@MainActivity)
+            healthGroups = Health.groups(this@MainActivity)
             pushStatus()
             askMotionOnce()
             askNotifyOnce()
             if (Sync.token(this@MainActivity) == null || !(stepsOn || Sync.scrollAllowed(this@MainActivity))) return@launch
             Sync.schedule(this@MainActivity)
-            lastError = try { Sync.run(this@MainActivity); null } catch (e: Exception) { e.message }
+            var sent = false
+            lastError = try { Sync.run(this@MainActivity); sent = true; null } catch (e: Exception) { e.message }
             pushStatus()
+            if (sent) syncHealth(force) // last, so the steps are in and on screen first
         }
     }
 
@@ -208,6 +246,8 @@ class MainActivity : ComponentActivity() {
             .put("reminders", Reminders.enabled(this) && Reminders.canNotify(this))
             .put("live", live.hasCounter() && live.allowed())
             .put("syncedAt", p.getLong("syncedAt", 0)).put("todaySteps", p.getLong("syncedSteps", -1))
+            .put("background", background).put("battery", Sync.batteryFree(this))
+            .put("healthOn", Health.on(this)).put("healthGroups", JSONObject(healthGroups))
             .put("error", lastError ?: JSONObject.NULL)
             .put("version", packageManager.getPackageInfo(packageName, 0).versionName)
             .toString()
@@ -231,8 +271,31 @@ class MainActivity : ComponentActivity() {
         @JavascriptInterface fun connectSteps() = runOnUiThread {
             when (health) {
                 "ok" -> askSteps.launch(Sync.PERMISSIONS)
-                "update" -> openOutside(Uri.parse("market://details?id=com.google.android.apps.healthdata&url=healthconnect%3A%2F%2Fonboarding"))
+                "update" -> openHealthConnectPage()
             }
+        }
+
+        // "activity", "heart" or "sleep": the Fitness tab asks for each when the player wants it.
+        @JavascriptInterface fun connectHealth(group: String) = runOnUiThread {
+            val wanted = Health.GROUPS[group] ?: return@runOnUiThread
+            when (health) {
+                "ok" -> { askedHealth = group; askedHealthAt = SystemClock.elapsedRealtime(); askHealth.launch(wanted) }
+                "update" -> openHealthConnectPage()
+            }
+        }
+
+        // The page tells the server first (/health_consent); this is the phone's half of the switch.
+        @JavascriptInterface fun setHealth(on: Boolean) = runOnUiThread {
+            Health.set(this@MainActivity, on)
+            pushStatus()
+            if (on) lifecycleScope.launch { syncHealth(force = true) }
+        }
+
+        // Android's own box: "Let app always run in background?" Without it many phones stop the sync after a few days.
+        @SuppressLint("BatteryLife")
+        @JavascriptInterface fun fixBattery() = runOnUiThread {
+            try { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))) }
+            catch (e: Exception) { try { startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) } catch (e: Exception) { /* not on this phone */ } }
         }
 
         @JavascriptInterface fun connectScroll() = runOnUiThread { Sync.openScrollSettings(this@MainActivity) }
@@ -245,9 +308,11 @@ class MainActivity : ComponentActivity() {
 
         @JavascriptInterface fun taxDone(day: String) = Reminders.taxDone(this@MainActivity, day)
 
+        @JavascriptInterface fun setCamps(on: Boolean) = Reminders.setCamps(this@MainActivity, on)
+
         @JavascriptInterface fun testReminder() = runOnUiThread { Reminders.show(this@MainActivity, test = true) }
 
-        @JavascriptInterface fun syncNow() = runOnUiThread { sync() }
+        @JavascriptInterface fun syncNow() = runOnUiThread { sync(force = true) }
 
         // Passkeys need Android 9+. The game passes WebAuthn options JSON; the answer goes back to
         // window.onEffortPasskey(id, ok, json-or-reason).

@@ -17,7 +17,8 @@ import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZonedDateTime
 
-// Two evening pings: 6pm, when the Taxman's in (on Sunday he's off, so it's the raid lobby opening), and 9pm if
+// Once a squad's camps are open (Last Light): 8am, last night's result is in, and 9pm, an hour till the horde.
+// On the old game, two evening pings: 6pm, when the Taxman's in (on Sunday he's off, so it's the raid lobby opening), and 9pm if
 // you haven't fought him yet, with two hours left (on Sunday, if your squad hasn't raided). The phone books them itself, so they work without the internet. A sleeping phone can deliver an alarm
 // late, so each ping checks the clock first and stays quiet if its moment has passed. Android forgets an app's
 // alarms when the app is updated or the phone restarts, so they're booked again then, and every time the app opens.
@@ -38,11 +39,19 @@ object Reminders {
     // The game tells the app when today's fight is done (on Sunday, the raid), so the 9pm ping stays quiet.
     fun taxDone(c: Context, day: String) = Sync.prefs(c).edit().putString("taxDone", day).apply()
 
-    // The next 6pm and 9pm on this phone's clock. Inexact on purpose (no special alarm permission needed);
+    fun camps(c: Context) = Sync.prefs(c).getBoolean("camps", false)
+    // The game says which game this squad is on, every time it opens. Changing over rebooks the pings at the new times.
+    fun setCamps(c: Context, on: Boolean) {
+        if (camps(c) == on) return
+        Sync.prefs(c).edit().putBoolean("camps", on).apply()
+        schedule(c)
+    }
+
+    // The next 6pm (8am with camps) and 9pm on this phone's clock. Inexact on purpose (no special alarm permission needed);
     // they usually land within a minute or so.
     fun schedule(c: Context) {
         if (!enabled(c)) return
-        book(c, SOON, 18, 0)
+        book(c, SOON, if (camps(c)) 8 else 18, 0)
         book(c, MISSED, 21, 0)
     }
 
@@ -61,17 +70,21 @@ object Reminders {
         if (!canNotify(c)) return
         // Late alarms stay quiet: the 6pm one only before the Taxman leaves at 11, the 9pm one only before 11 too.
         val hour = LocalTime.now().hour
-        if (!test && kind == SOON && hour !in 18..22) return
-        if (!test && kind == MISSED && hour !in 21..22) return
-        if (kind == MISSED && Sync.prefs(c).getString("taxDone", null) == LocalDate.now().toString()) return
+        val camps = camps(c)
+        if (!test && kind == SOON && hour !in (if (camps) 8..11 else 18..22)) return
+        if (!test && kind == MISSED && hour !in (if (camps) 21..21 else 21..22)) return
+        if (!camps && kind == MISSED && Sync.prefs(c).getString("taxDone", null) == LocalDate.now().toString()) return
         val nm = c.getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CHANNEL, "Evening reminders", NotificationManager.IMPORTANCE_HIGH).apply {
-            description = "6pm when the Taxman's in (6pm to 11pm), and 9pm if you haven't fought him"
+            description = if (camps) "8am for how last night went, and 9pm before the horde" else "6pm when the Taxman's in (6pm to 11pm), and 9pm if you haven't fought him"
         })
         val sunday = LocalDate.now().dayOfWeek == DayOfWeek.SUNDAY
         // Wednesdays are the Midweek Hunt: no Taxman.
         val wednesday = LocalDate.now().dayOfWeek == DayOfWeek.WEDNESDAY
         val (title, body) = when {
+            camps && test -> "Notifications are on" to "8am for how last night went, 9pm for an hour till the horde."
+            camps && kind == MISSED -> "The horde's here at 10" to "An hour to fix that wall."
+            camps -> "Last night's in" to "See if your camp's still standing."
             test -> "Notifications are on" to "A ping at 6pm when the Taxman's in, and at 9pm if you haven't fought him."
             sunday && kind == MISSED -> "Raid lobby's open till 11pm" to "If your squad hasn't raided yet, there's still time."
             wednesday && kind == MISSED -> "The Hunt's open till 11pm" to "If you haven't hunted yet, there's still time. No Taxman today."
@@ -128,6 +141,8 @@ object Reminders {
 // Fires at 6pm and 9pm (shows the ping and books the next), and after a restart or an update (rebooks them).
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(c: Context, intent: Intent) {
+        // A restart, an update or an evening ping is also a chance to sync, if the phone's been holding it back.
+        if (Sync.token(c) != null) { Sync.schedule(c); Sync.nudge(c) }
         if (!Reminders.enabled(c)) return
         if (intent.action == null) Reminders.show(c, intent.getStringExtra("kind") ?: "soon")
         Reminders.schedule(c)

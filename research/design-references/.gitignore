@@ -1,0 +1,8 @@
+# Reference images are other people's artwork: keep them on this machine, never commit or publish them.
+# (Files committed before this rule was added are still tracked: see last-light/README.md, "Housekeeping".)
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.gif
+*.avif

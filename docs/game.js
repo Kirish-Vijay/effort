@@ -119,6 +119,7 @@ const DEFAULT_RULES = {
   trackSteps: 30000,        // the season track: a tier for every 30,000 of your own steps…
   trackTiers: 20,           // …up to 20
   chapterReward: 30,        // Efforts for reading each story chapter
+  campsFrom: null,          // Last Light: the day camps open for people without a squad, and what the welcome screen describes. Squads go by groups.camp_from
   bountyReward: 25,         // Efforts each for every weekly squad bounty
   triviaSeconds: 25,
   triviaFailShare: 2 / 3,   // when someone dies everyone gets one question; 2/3 of the squad wrong = paralysed
@@ -210,6 +211,8 @@ function stats(answers) {
   const a = answers || {};
   const w = { power: 1, guard: 1, speed: 1, brains: 1, luck: 1 };
   for (const [q, map] of Object.entries(LEAN)) for (const s of (map[a[q]] || "").split(" ").filter(Boolean)) w[s] += 1;
+  // Height and weight, if they've added them, lean two stats each by a point (the server works out which).
+  for (const s of String(a.lean || "").split(" ")) if (s in w) w[s] += 1;
   // The free answers each nudge one stat, so two people with the same picks still differ.
   for (const k of ["hue", "month", "number", "word"]) {
     const v = String(a[k] ?? "").trim().toLowerCase();
@@ -1646,15 +1649,21 @@ const BOUNTIES = {
   taxman: { label: (n) => `Fight the Taxman ${n * 4} times between you`, need: (n) => n * 4, of: (d) => d.taxFights || 0 },
   goal: { label: () => "Make the step goal before Sunday's raid", need: () => 1, of: (d) => (d.goalMet ? 1 : 0) },
   raid: { label: () => "Win Sunday's raid", need: () => 1, of: (d) => (d.raidWon ? 1 : 0) },
+  camp: { camp: 1, label: (n) => `Keep the HQ standing ${n * 5} nights between you`, need: (n) => n * 5, of: (d) => d.held || 0 },
+  hold: { camp: 1, label: () => "Someone's camp gets through a night without a scratch", need: () => 1, of: (d) => (d.clean ? 1 : 0) },
+  stars: { camp: 1, label: (n) => `Win ${n * 4} raid stars between you`, need: (n) => n * 4, of: (d) => d.stars || 0 },
 };
-function bountiesFor(code, weekStart, n) {
-  const r = rng(hash(`${code}:${weekStart}`)), ids = Object.keys(BOUNTIES).filter((k) => !BOUNTIES[k].min || n >= BOUNTIES[k].min), out = [];
+function bountiesFor(code, weekStart, n, camps) {
+  const r = rng(hash(`${code}:${weekStart}`)), ids = Object.keys(BOUNTIES).filter((k) => !BOUNTIES[k].camp && !BOUNTIES[k].min || n >= BOUNTIES[k].min), out = [];
   while (out.length < 3 && ids.length) out.push(ids.splice(Math.floor(r() * ids.length), 1)[0]);
+  // The Taxman and the Sunday raid are gone once a squad's camps are open: those bounties become camp ones.
+  if (camps) for (const [k, to] of Object.entries({ taxman: "camp", goal: "hold", raid: "stars" })) { const i = out.indexOf(k); if (i >= 0) out[i] = to; }
   return out.map((id, i) => ({ id, slot: i + 1, label: BOUNTIES[id].label(n), need: BOUNTIES[id].need(n) }));
 }
-// Progress on this week's bounties. d: { ids, days (Mon-Sun), steps {id: {day: n}}, taxFights, goalMet, raidWon }.
+// Progress on this week's bounties. d: { ids, days (Mon-Sun), steps {id: {day: n}}, taxFights, goalMet, raidWon }, or with
+// camps: true, { held, clean, stars } in place of the last three.
 function bountyProgress(code, weekStart, d) {
-  return bountiesFor(code, weekStart, d.ids.length).map((b) => { const have = BOUNTIES[b.id].of(d); return { ...b, have: Math.min(have, b.need), done: have >= b.need }; });
+  return bountiesFor(code, weekStart, d.ids.length, d.camps).map((b) => { const have = BOUNTIES[b.id].of(d); return { ...b, have: Math.min(have, b.need), done: have >= b.need }; });
 }
 
 // ---------- what the server believes ----------

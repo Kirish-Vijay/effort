@@ -1,0 +1,6 @@
+<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><style>body{margin:0;background:#0b1433;color:#fff;font:12px system-ui}canvas{display:block}</style><div id=a></div><script src="/camp.js"></script><script src="/camp-art.js"></script><script>
+const q=new URLSearchParams(location.search),TW=+q.get("tw")||27,hq=+q.get("hq")||8,mode=q.get("mode")||"dusk";const S=CampArt.get(TW),c=document.createElement("canvas"),W=innerWidth,H=Math.max(300,S.high+S.TH*4);c.width=W*S.dpr;c.height=H*S.dpr;c.style.width=W+"px";c.style.height=H+"px";a.append(c);const x=c.getContext("2d");x.scale(S.dpr,S.dpr);
+const o=Camp.night({camp:Camp.sample(hq,3,q.get("style")||"gap"),squad:"a",day:"2027-01-05",monday:"2027-01-04"});const B=Camp.start(o);for(let i=0;i<(+q.get("t")||0);i++)Camp.step(B);
+const Z=B.Z.filter(z=>z.on&&z.out).map(z=>({t:z.t,x:z.x+.5+((z.i*37)%10-5)/14,y:z.y+.5+((z.i*53)%10-5)/14,o:z.i%4,step:z.i%2,flip:z.x-z.y>0,sash:false}));
+const t=performance.now();for(let i=0;i<30;i++)S.draw(x,{B:B.B,Z,mode,x:W/2+(+q.get("dx")||0),y:S.TH*2+(+q.get("dy")||0),time:i*30});document.title=((performance.now()-t)/30).toFixed(1)+"ms";
+</script>

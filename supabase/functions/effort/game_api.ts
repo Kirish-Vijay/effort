@@ -17,6 +17,7 @@
 //   POST /squad_create make a squad and join it
 import { rules } from "./rules.ts";
 import { chatLatest, chatRoute } from "./chat.ts";
+import { campOn, campRoute, isCampRoute, nightJob, payWalks, solo } from "./camp_api.ts";
 
 // deno-lint-ignore no-explicit-any
 type Any = any;
@@ -93,11 +94,17 @@ function raidWindow(now: number, test: number | null) {
 }
 
 // ---------- reading data ----------
-const MEMBER_COLS = "id,name,character,gear,raid_pos,tz,created_at,steps_synced_at,steps_source,scroll_synced_at,cosmetics";
+const MEMBER_COLS = "id,name,character,gear,raid_pos,tz,created_at,steps_synced_at,steps_source,scroll_synced_at,scroll_source,cosmetics";
+// Height and weight leave a mark on the quiz answers (see fitness.ts). It goes to nobody but the player: everyone else
+// gets the stats that come out of it.
+const quizOf = (c: Any) => { if (!c) return null; const { lean: _lean, ...rest } = c; return rest; };
 async function squadOf(db: Any, playerId: string) {
   const { data: mine } = await db.from("memberships").select("group_id, groups(*)").eq("player_id", playerId).order("joined_at").limit(1);
   const g = mine?.[0]?.groups;
   if (!g) return null;
+  return squadById(db, g);
+}
+async function squadById(db: Any, g: Any) {
   const { data: mem } = await db.from("memberships").select(`joined_at, players(${MEMBER_COLS})`).eq("group_id", g.id).order("joined_at");
   return { group: g, members: (mem ?? []).map((m: Any) => ({ ...m.players, joined_at: m.joined_at })) };
 }
@@ -173,7 +180,7 @@ async function allRows(make: () => Any) {
 async function ledgerFor(db: Any, ids: string[]) {
   const data = await allRows(() => db.from("ledger").select("id,player_id,kind,ref,amount,xp,note,at").in("player_id", ids)
     .order("at", { ascending: false }).order("id", { ascending: false }));
-  const out: Record<string, Any> = Object.fromEntries(ids.map((id) => [id, { wallet: 0, xp: 0, inv: {}, rows: [], copy: {}, paid: {}, sold: {}, won: {} }]));
+  const out: Record<string, Any> = Object.fromEntries(ids.map((id) => [id, { wallet: 0, xp: 0, inv: {}, rows: [], copy: {}, paid: {}, sold: {}, won: {}, old: {} }]));
   for (const r of data ?? []) {
     const L = out[r.player_id];
     L.wallet += r.amount; L.xp += r.xp; L.rows.push(r);
@@ -184,11 +191,13 @@ async function ledgerFor(db: Any, ids: string[]) {
         const { id, n } = copyOf(r.ref), won = isDrop(r);
         L.inv[id] = 0; L.copy[id] = n; L.paid[id] = won ? dropValue(id) : -r.amount;
         if (won) L.won[id] = true; else delete L.won[id];
+        delete L.old[id];
       }
       else if (r.kind === "upgrade") {
         const [c, lv] = String(r.ref).split(":"), { id, n } = copyOf(c);
         if (id in L.inv && L.copy[id] === n) { L.inv[id] = Math.max(L.inv[id], Number(lv) || 0); L.paid[id] += -r.amount; }
-      } else if (r.kind === "sell") { const { id } = copyOf(r.ref); delete L.inv[id]; delete L.paid[id]; delete L.won[id]; L.sold[id] = (L.sold[id] || 0) + 1; }
+      } else if (r.kind === "camp-start") L.old = Object.fromEntries(Object.keys(L.inv).map((id) => [id, true])); // bought with the old game's Efforts
+      else if (r.kind === "sell") { const { id } = copyOf(r.ref); delete L.inv[id]; delete L.paid[id]; delete L.won[id]; L.sold[id] = (L.sold[id] || 0) + 1; }
     }
   }
   return out;
@@ -215,6 +224,7 @@ async function packPence(db: Any, id: string, now: number) {
 // ---------- settling days ----------
 const netOf = (E: number, rate: number, knocked: number, steal: number) => E - Math.round(E * rate * (1 - knocked)) + Math.round(E * steal);
 
+const campFrom = (squad: Any) => (squad ? squad.group.camp_from : G.RULES.campsFrom) ?? null;
 // Pays out every finished day since the player last checked: steps → Efforts, minus the Taxman's cut.
 // A day you fought him uses the terms you fought for (part of it was paid on the night); a day you
 // didn't fight pays the full tax.
@@ -222,9 +232,10 @@ async function settleDays(db: Any, player: Any, squad: Any, L: Any, now: number)
   const tz = player.tz || SQUAD_TZ;
   const today = localDate(now, tz);
   const from = [LAUNCH_DAY, localDate(Date.parse(player.created_at), tz), addDays(today, -21)].sort().pop()!;
-  const yesterday = addDays(today, -1);
+  // Once the squad's camps open, Last Light pays for walking (camp_api.ts): this only finishes the days before that.
+  const opens = campFrom(squad), yesterday = opens && opens < today ? addDays(opens, -1) : addDays(today, -1);
   if (from > yesterday) return 0;
-  const done = new Set(L.rows.filter((r: Any) => r.kind === "day").map((r: Any) => r.ref));
+  const done = new Set(L.rows.filter((r: Any) => r.kind === "day" || r.kind === "walk").map((r: Any) => r.ref));
   const days = daysFrom(from, yesterday).filter((d) => !done.has(d));
   if (!days.length) return 0;
   const ids = squad ? squad.members.map((m: Any) => m.id) : [player.id];
@@ -258,12 +269,12 @@ async function settleDays(db: Any, player: Any, squad: Any, L: Any, now: number)
 // True once a day's been paid off at midnight ("day" row). After a time-zone change the phone's "today" can be a
 // date that's already settled; nothing may pay that date again.
 async function daySettled(db: Any, playerId: string, day: string) {
-  const { data } = await db.from("ledger").select("ref").eq("player_id", playerId).eq("kind", "day").eq("ref", day).maybeSingle();
-  return !!data;
+  const { data } = await db.from("ledger").select("ref").eq("player_id", playerId).in("kind", ["day", "walk"]).eq("ref", day).limit(1);
+  return !!data?.length;
 }
 async function bankToday(db: Any, player: Any, squad: Any, now: number) {
   const tz = goodTz(player.tz), day = localDate(now, tz), w = taxWindow(now, tz, null);
-  if (day < LAUNCH_DAY) return false;
+  if (day < LAUNCH_DAY || (campFrom(squad) && day >= campFrom(squad))) return false;
   if (await daySettled(db, player.id, day)) return false;
   const off = G.taxDayOff(day);
   const { data: f } = await db.from("tax_fights").select("*").eq("player_id", player.id).eq("day", day).maybeSingle();
@@ -342,7 +353,7 @@ async function rosterFor(db: Any, squad: Any, weekStart: string, to: string, amo
   return squad.members.map((m: Any) => {
     const row = T.rows.find((r: Any) => r.id === m.id) || G.weekTable(rows).rows.find((r: Any) => r.id === m.id), L = ledgers[m.id];
     return {
-      id: m.id, name: m.name, answers: m.character || null, wear: m.cosmetics || {}, stats: statsOf(m), equipped: cleanGear(m.gear, L.inv), inv: L.inv,
+      id: m.id, name: m.name, answers: quizOf(m.character), wear: m.cosmetics || {}, stats: statsOf(m), equipped: cleanGear(m.gear, L.inv), inv: L.inv,
       pos: m.raid_pos || null, weekSteps: row.weekSteps, stride: row.stride, title: row.title, fresh: row.fresh, goalDays: rows.find((r: Any) => r.id === m.id)?.goalDays ?? 6, level: level(L),
     };
   });
@@ -398,7 +409,12 @@ async function seasonState(db: Any, player: Any, squad: Any, L: Any, now: number
       ]);
       const goalMet = raid.data?.goal ? !!raid.data.goal.met : G.squadGoal(Number(squad.group.tier) || 1, rows).met;
       const wsteps = Object.fromEntries(ids.map((id: string) => [id, Object.fromEntries(days.map((d) => [d, steps[id]?.[d] ?? 0]))]));
-      const list = G.bountyProgress(squad.group.code, weekStart, { ids, days, steps: wsteps, taxFights: fights.count ?? 0, goalMet, raidWon: raid.data?.status === "done" && raid.data.result?.how === "won" });
+      const camps = !!squad.group.camp_from && weekStart >= squad.group.camp_from;
+      const [cn, cr] = camps ? await Promise.all([
+        db.from("camp_nights").select("hq,kept").in("player_id", ids).gte("day", weekStart).lte("day", days[6]),
+        db.from("camp_raids").select("stars").in("player_id", ids).eq("week", weekStart),
+      ]) : [];
+      const list = G.bountyProgress(squad.group.code, weekStart, { camps, held: cn?.data?.filter((r: Any) => r.hq).length, clean: cn?.data?.some((r: Any) => r.kept >= 100), stars: cr?.data?.reduce((a: number, r: Any) => a + r.stars, 0), ids, days, steps: wsteps, taxFights: fights.count ?? 0, goalMet, raidWon: raid.data?.status === "done" && raid.data.result?.how === "won" });
       for (const b of list) bounties.push({ ...b, weekStart, current: weekStart === thisMonday, ref: `${S.id}:b:${weekStart}:${b.slot}` });
     }
   }
@@ -421,9 +437,23 @@ const LOBBY_STALE_MS = 20000;
 // ---------- the routes ----------
 const GAME_ROUTES = new Set(["game", "tax_start", "tax_finish", "raid_lobby", "raid_join", "raid_sync", "raid_finish", "buy", "upgrade", "sell", "equip", "season_claim", "den_give", "wardrobe", "gamba", "hunt_finish",
   "chat_list", "chat_around", "chat_send", "chat_edit", "chat_delete", "chat_search", "chat_pings"]);
+// Whether last night's horde is still waiting to be watched.
+async function campUnseen(db: Any, id: string) {
+  const { data } = await db.from("camp_nights").select("seen_at").eq("player_id", id).order("day", { ascending: false }).limit(1);
+  return !!data?.length && !data[0].seen_at;
+}
+// The 10pm horde, for every squad whose camps are open.
+// Until their camp's open, walking waits: opening one caps what they bring, and today's steps shouldn't count towards that.
+const hasCamp = async (db: Any, id: string) => !!(await db.from("camps").select("player_id").eq("player_id", id).maybeSingle()).data;
+export async function runNights(db: Any) {
+  G = await rules();
+  if (!G.Camp) throw new Error("camp.js isn't in app_files");
+  const inv = async (ids: string[]) => Object.fromEntries(Object.entries(await ledgerFor(db, ids)).map(([id, L]) => [id, (L as Any).inv]));
+  return await nightJob(db, (g) => squadById(db, g), { C: G.Camp, G, inv }, Date.now());
+}
 export async function gameRoute(action: string, body: Any, ctx: { db: Any; json: Any; fail: Any; playerByToken: Any }) {
   const { db, json, fail } = ctx;
-  if (!GAME_ROUTES.has(action)) return null;
+  if (!GAME_ROUTES.has(action) && !isCampRoute(action)) return null;
   G = await rules();
   const now = Date.now();
   const player = await ctx.playerByToken(body.token);
@@ -431,16 +461,19 @@ export async function gameRoute(action: string, body: Any, ctx: { db: Any; json:
   const tz = goodTz(player.tz);
   const squad = await squadOf(db, player.id);
   const test = squad?.group.test_until ? Date.parse(squad.group.test_until) : null;
+  const camps = campOn(squad ?? solo(player, G), now), inv = async (ids: string[]) => Object.fromEntries(Object.entries(await ledgerFor(db, ids)).map(([id, L]) => [id, (L as Any).inv]));
+  if (isCampRoute(action)) return campRoute(action, body, { db, json, fail, player, squad, G, inv, now, settleOld: async () => settleDays(db, player, squad, (await ledgerFor(db, [player.id]))[player.id], now) });
+  if (camps && ["tax_start", "raid_lobby", "raid_join", "raid_sync", "hunt_finish", "den_give"].includes(action)) return fail("That's gone. Your camp's open instead: update or reload the app");
   if (action.startsWith("chat_")) return chatRoute(action, body, { db, json, fail, player, squad });
 
   switch (action) {
     case "game": {
       let L = (await ledgerFor(db, [player.id]))[player.id];
-      const settled = (await settleDays(db, player, squad, L, now)) + (await bankToday(db, player, squad, now) ? 1 : 0);
+      const settled = (await settleDays(db, player, squad, L, now)) + (await bankToday(db, player, squad, now) ? 1 : 0) + (camps && G.Camp && await hasCamp(db, player.id) ? await payWalks(db, G.Camp, player, campFrom(squad), now) : 0);
       // Last week's table, if nobody's settled it yet (no raid happened).
       const thisMonday = mondayOf(localDate(now, SQUAD_TZ));
       // (Not while last week's raid has been moved to today and is still to come: that raid settles it.)
-      if (squad && squad.members.length >= 2 && Date.parse(squad.group.created_at) < zoned(thisMonday, 0, 0, SQUAD_TZ) && raidWindow(now, test).slot !== addDays(thisMonday, -1)) await settleWeek(db, squad, addDays(thisMonday, -7));
+      if (squad && !(squad.group.camp_from && addDays(thisMonday, -7) >= squad.group.camp_from) && squad.members.length >= 2 && Date.parse(squad.group.created_at) < zoned(thisMonday, 0, 0, SQUAD_TZ) && raidWindow(now, test).slot !== addDays(thisMonday, -1)) await settleWeek(db, squad, addDays(thisMonday, -7));
       if (settled || squad) L = (await ledgerFor(db, [player.id]))[player.id];
       const today = localDate(now, tz);
       const tw = taxWindow(now, tz, test), rw = raidWindow(now, test);
@@ -464,7 +497,7 @@ export async function gameRoute(action: string, body: Any, ctx: { db: Any; json:
           code: squad.group.code, name: squad.group.name, tier: squad.group.tier, test_until: squad.group.test_until, bosses: bossChoice(squad.group, gameDay(squad, now)), den,
           members: squad.members.map((m: Any) => {
             const w = week.find((x: Any) => x.id === m.id), Lm = ledgers[m.id];
-            return { id: m.id, name: m.name, character: m.character, wear: m.cosmetics || {}, gear: cleanGear(m.gear, Lm.inv), pos: m.raid_pos, level: level(Lm),
+            return { id: m.id, name: m.name, character: m.id === player.id ? m.character : quizOf(m.character), stats: statsOf(m), wear: m.cosmetics || {}, gear: cleanGear(m.gear, Lm.inv), pos: m.raid_pos, level: level(Lm),
               weekSteps: w.weekSteps, todaySteps: w.todaySteps, fresh: w.fresh, goalDays: w.goalDays, synced: m.steps_synced_at, joined_at: m.joined_at, days: days[m.id], all: totals[m.id] };
           }),
         };
@@ -473,23 +506,23 @@ export async function gameRoute(action: string, body: Any, ctx: { db: Any; json:
           db.from("raids").select("slot,tier,result,ends_at").eq("group_id", squad.group.id).eq("status", "done").order("ends_at", { ascending: false }).limit(1),
         ]);
         raid = cur; lastRaid = last?.[0] ?? null;
-        hunt = await huntState(db, player, squad, L, now, den);
+        hunt = camps ? null : await huntState(db, player, squad, L, now, den);
         if (raid?.status === "lobby") {
           const { data: lob } = await db.from("raid_lobby").select("player_id,ready,seen").eq("raid_id", raid.id);
           raid.lobby = (lob ?? []).filter((r: Any) => Date.parse(r.seen) > now - LOBBY_STALE_MS).map((r: Any) => ({ id: r.player_id, ready: r.ready }));
         }
       }
       return json({
-        ok: true, now,
+        ok: true, now, camps: campFrom(squad) ? { from: campFrom(squad), on: camps, unseen: camps ? await campUnseen(db, player.id) : false } : null,
         me: { id: player.id, name: player.name, platform: player.platform, tz, character: player.character, wear: player.cosmetics || {}, owned: ownedCosmetics(L), gear: cleanGear(player.gear, L.inv), pos: player.raid_pos,
           created_at: player.created_at, steps_synced_at: player.steps_synced_at, steps_source: player.steps_source, scroll_synced_at: player.scroll_synced_at, scroll_source: player.scroll_source },
-        wallet: L.wallet, xp: L.xp, inv: L.inv, paid: L.paid, won: Object.keys(L.won),
+        wallet: L.wallet, xp: L.xp, inv: L.inv, paid: L.paid, keepsakes: camps ? Object.keys(L.old) : [], won: Object.keys(L.won),
         today: { day: today, rawSteps: raw?.steps ?? 0, debt, steps: Math.max(0, (raw?.steps ?? 0) - debt),
           scroll: scroll ? scroll.minutes ?? scroll.auto_minutes ?? null : null, scrollLinked: scrollLinked(player) },
         stepWeek: myWeek, allTime: totals[player.id],
         fight, windows: { tax: tw, raid: rw }, squad: squadOut, raid, lastRaid, season: await seasonState(db, player, squad, L, now, den), hunt, chat: { latest: await chatLatest(db, squad) },
         features: Object.fromEntries(Object.keys(G.FEATURES).map((f) => [f, G.featureOn(f, gameDay(squad, now))])), gameDay: gameDay(squad, now),
-        ledger: L.rows.slice(0, 25).map((r: Any) => ({ kind: r.kind, ref: r.ref, amount: r.amount, note: r.note, at: r.at })),
+        ledger: L.rows.filter((r: Any, i: number) => i < 25 || ((r.kind === "walk" || r.kind === "tax") && r.ref === today)).map((r: Any) => ({ kind: r.kind, ref: r.ref, amount: r.amount, note: r.note, at: r.at })),
         gamba: { today: L.rows.filter((r: Any) => r.kind === "gamba" && String(r.ref).startsWith(today + ":")).length, credits: gambaCredits(L), weekPence: await packPence(db, player.id, now) },
         house: await houseTotal(db),
       });
@@ -663,6 +696,8 @@ export async function gameRoute(action: string, body: Any, ctx: { db: Any; json:
       const L = (await ledgerFor(db, [player.id]))[player.id];
       const item = G.itemById(body.item);
       if (!item || !(item.id in L.inv)) return fail("You don't own that");
+      // Only so much carries over from the old game, so its gear can't be cashed in either.
+      if (camps && L.old[item.id]) return fail("That's from before the horde. It's yours to wear, not to sell");
       const amount = G.sellPrice(L.paid[item.id]);
       if (amount <= 0) return fail("The shop won't buy that one");
       const { error } = await db.from("ledger").insert({ player_id: player.id, kind: "sell", ref: copyRef(item.id, L.copy[item.id]), amount, xp: 0,

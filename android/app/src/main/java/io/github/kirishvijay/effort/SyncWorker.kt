@@ -9,6 +9,7 @@ import androidx.work.WorkerParameters
 class SyncWorker(context: Context, params: WorkerParameters) : CoroutineWorker(context, params) {
     override suspend fun doWork(): Result = try {
         Sync.run(applicationContext)
+        Health.sync(applicationContext) // once an hour at most, and only once steps are in
         Result.success()
     } catch (e: SecurityException) {
         Result.success()

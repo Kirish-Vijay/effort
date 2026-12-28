@@ -13,11 +13,30 @@ class PrivacyActivity : ComponentActivity() {
                 Ui.title(this, "Your data"),
                 Ui.body(
                     this,
-                    "Effort reads two things, only once you allow them: your step count (from Health Connect) and how " +
-                        "many minutes you spend in short-video apps like TikTok and Instagram (from Android's usage " +
-                        "access). It sends daily totals to your Effort account, which your squad sees in the game. It doesn't " +
-                        "read anything else, and nothing is shared outside the game.\n\nTo stop it, turn the permission off " +
-                        "in Health Connect or Settings → Usage access, or uninstall the app.",
+                    "Effort only reads what you allow, and you can say no to any of it.",
+                ),
+                Ui.body(
+                    this,
+                    "What your squad sees\n\nYour daily steps, from Health Connect, and your minutes in short-video apps like " +
+                        "TikTok and Instagram, from Android's usage access. Effort sends the daily totals to your account " +
+                        "for the game. With the app open, it can also use your phone's own step counter to keep the count moving.",
+                ),
+                Ui.body(
+                    this,
+                    "What only you see\n\nIf you turn on health readings in the Fitness tab, Effort also reads the kinds you " +
+                        "allow from Health Connect:\n\n" +
+                        "Activity: distance, active calories, floors climbed and workouts.\n" +
+                        "Heart: resting heart rate, VO2 max and blood oxygen.\n" +
+                        "Sleep: when you slept and when you were awake, to work out how long.\n\n" +
+                        "It also works out how your steps spread over the day and how many minutes were brisk.\n\n" +
+                        "Effort saves a summary of each day to your account, to show you your own fitness. Your squad never " +
+                        "sees it. It's never sold and never used for ads.",
+                ),
+                Ui.body(
+                    this,
+                    "How to stop\n\nTurn health readings off in the Fitness tab and every one saved to your account is deleted. " +
+                        "Turning a permission off in Health Connect, or Settings → Usage access, stops new readings but " +
+                        "keeps what's already saved.",
                 ),
                 Ui.button(this, "OK", Ui.Style.Secondary) { finish() },
             ),

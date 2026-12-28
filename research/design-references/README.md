@@ -1,3 +1,5 @@
+> **Last Light and Fitness (28 December 2026):** that board is in [last-light/README.md](last-light/README.md). Everything below is the earlier work.
+
 # Effort: design reference board for the journey map, Winny's Gamba Bucket and skin tiers
 
 Researched 31 Oct 2026. These three features sit inside Effort's existing game UI (`docs/game.css`): dark navy

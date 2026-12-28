@@ -27,7 +27,7 @@ function stale(G: any) {
 export async function rules() {
   if (loaded && Date.now() - loaded.at < KEEP_MS) return loaded.game;
   pending ??= (async () => {
-    const { data, error } = await db.from("app_files").select("name,body").in("name", ["items.js", "game.js"]);
+    const { data, error } = await db.from("app_files").select("name,body").in("name", ["items.js", "game.js", "camp.js"]);
     if (error) throw new Error(`Couldn't load the rules (${error.message})`);
     const file = (n: string) => {
       const f = data?.find((x) => x.name === n);
@@ -39,6 +39,8 @@ export async function rules() {
     for (const code of [file("items.js"), file("game.js")]) new Function("window", "globalThis", code)(root, root);
     const why = stale(root.Game);
     if (why) throw Object.assign(new Error(`The rules in app_files are out of date (${why}). Upload the new game.js`), { stale: true });
+    const camp = data?.find((x) => x.name === "camp.js");
+    if (camp) try { new Function("window", "globalThis", camp.body as string)(root, root); root.Game.Camp = root.Camp; } catch (e) { console.error("camp.js", e); }
     loaded = { at: Date.now(), game: root.Game };
     return root.Game;
   })().finally(() => { pending = null; });

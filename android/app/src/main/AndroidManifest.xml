@@ -3,9 +3,19 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
-    <!-- Only steps. Background reading lets the sync carry on with the app closed. -->
+    <!-- Steps, for the game. Background reading lets the sync carry on with the app closed. -->
     <uses-permission android:name="android.permission.health.READ_STEPS" />
     <uses-permission android:name="android.permission.health.READ_HEALTH_DATA_IN_BACKGROUND" />
+    <!-- Private readings for the Fitness tab, only if the player turns them on. Asked for as three groups:
+         activity, heart and sleep. -->
+    <uses-permission android:name="android.permission.health.READ_DISTANCE" />
+    <uses-permission android:name="android.permission.health.READ_ACTIVE_CALORIES_BURNED" />
+    <uses-permission android:name="android.permission.health.READ_FLOORS_CLIMBED" />
+    <uses-permission android:name="android.permission.health.READ_EXERCISE" />
+    <uses-permission android:name="android.permission.health.READ_RESTING_HEART_RATE" />
+    <uses-permission android:name="android.permission.health.READ_VO2_MAX" />
+    <uses-permission android:name="android.permission.health.READ_OXYGEN_SATURATION" />
+    <uses-permission android:name="android.permission.health.READ_SLEEP" />
     <!-- The phone's own step counter, for the live count between Health Connect's updates. -->
     <uses-permission android:name="android.permission.ACTIVITY_RECOGNITION" />
     <!-- Minutes in short-video apps, for the scroll budget. The player turns this on in Settings → Usage access. -->
@@ -14,6 +24,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- Lets the player choose to keep the sync running when the phone's saving battery. -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <queries>
         <package android:name="com.google.android.apps.healthdata" />
@@ -45,7 +57,7 @@
             </intent-filter>
         </activity>
 
-        <!-- Health Connect shows this when someone asks why the app wants their steps. -->
+        <!-- Health Connect shows this when someone asks why the app wants their data. -->
         <activity
             android:name=".PrivacyActivity"
             android:exported="true">

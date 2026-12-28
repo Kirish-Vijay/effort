@@ -1,0 +1,1 @@
+{ "name": "effort-dev", "private": true, "type": "module", "description": "Runs the real server code on a local Postgres. Nothing here is deployed.", "scripts": { "start": "node server.mjs" }, "dependencies": { "@electric-sql/pglite": "0.6.4" } }

@@ -46,9 +46,9 @@ if (!["lazy", "mixed", "keen"].includes(L.botPace)) L.botPace = "mixed";
 const save = () => { try { localStorage.setItem(KEY, JSON.stringify(L)); } catch { /* private mode: still works this session */ } };
 G.setRules(L.rules);
 
-const V = { tab: "daily", view: "main", tax: null, raid: null, result: null };
+const V = { tab: "camp", view: "main", tax: null, raid: null, result: null };
 // lab.html?tab=shop (or raid, tune) opens straight onto that tab.
-{ const t = new URLSearchParams(location.search).get("tab"); if (["daily", "raid", "shop", "tune"].includes(t)) V.tab = t; }
+{ const t = new URLSearchParams(location.search).get("tab"); if (["camp", "daily", "raid", "shop", "tune"].includes(t)) V.tab = t; }
 
 function toast(msg) {
   const t = $("#toast");
@@ -118,21 +118,40 @@ function render() {
   if (V.view === "tax") return renderTax();
   if (V.view === "raid") return renderRaid();
   if (V.view === "result") return renderResult();
-  const tabs = { daily: tabDaily, raid: tabRaid, shop: tabShop, tune: tabTune };
+  const tabs = { camp: tabCamp, daily: tabDaily, raid: tabRaid, shop: tabShop, tune: tabTune };
   const p = G.levelProgress(L.xp), cls = myClass();
   $("#app").innerHTML = `
     <header class="header">
       <div class="avatar"><div class="face has-fallback"><span class="fb">${head2d(L.answers)}</span>${portraitImg("walker", L.fromApp ? "app" : "lab" + G.hash(JSON.stringify(L.answers)), { w: 112, h: 112, frame: "head" })}</div><span class="lvl" title="Level">${p.lvl}</span></div>
       <div class="who"><b>${esc(L.name)}</b><div class="cls">${esc(cls.name)} · <span class="faint">${fmt(p.into)}/${fmt(p.need)} XP</span></div><div class="xp"><i style="width:${p.pct * 100}%"></i></div></div>
-      <div class="wallet"><span class="cur" title="Endeavours"><span class="cico">${gem()}</span>${fmt(gems(L.wallet))}</span><span class="cur" title="Efforts"><span class="cico">${coin()}</span>${L.wallet % PER_E()}</span></div>
+      <div class="wallet">${purseHtml()}</div>
       <button class="iconbtn" data-act="mute" aria-label="${FX.muted ? "Turn sound on" : "Turn sound off"}">${ic(FX.muted ? "soundOff" : "soundOn")}</button>
     </header>
     <div class="stack">${tabs[V.tab]()}</div>
-    <nav class="dock"><div class="inner">${[["daily", "Daily", "sword"], ["raid", "Raid", "raid"], ["shop", "Shop", "bag"], ["tune", "Tuning", "sliders"]].map(([k, l, i]) =>
+    <nav class="dock"><div class="inner">${[["camp", "Camp", "camp"], ["daily", "Daily", "sword"], ["raid", "Raid", "raid"], ["shop", "Shop", "bag"], ["tune", "Tuning", "sliders"]].map(([k, l, i]) =>
       `<button data-tab="${k}" ${V.tab === k ? 'aria-current="page"' : ""}>${ic(i)}${l}</button>`).join("")}</div></nav>`;
   hydratePortraits();
   syncSliders();
+  if (V.tab === "camp") mountCamp();
 }
+
+// ---------- Camp: a pretend squad on this device (lab-camp.js) ----------
+const tabCamp = () => `<section class="panel"><p class="small muted" style="margin:0 0 10px">A practice camp on this phone. The squad can't see it and nothing here counts. Pick how many steps you did today and tonight's horde turns up straight away.</p>
+    <div class="grid3">${[3000, 8000, 15000].map((n) => `<button class="btn xs blue" data-act="camp-day" data-n="${n}">${fmt(n)}</button>`).join("")}</div>
+    <div class="btn-row" style="margin-top:10px"><button class="btn xs" data-act="camp-coins">+1,000 Efforts</button><button class="btn xs" data-act="camp-reset">Start again</button></div></section>
+  <div class="camp-root" id="lab-camp"></div>`;
+const labFace = (id) => (id === LabCamp.ME ? L.answers : Walker.fallbackAnswers(id));
+function mountCamp() {
+  const purse = (n) => { L.wallet = Math.max(0, n); save(); };
+  LabCamp.bind({ purse: () => L.wallet, pay: (n) => purse(L.wallet + n), cls: () => myClass().id });
+  const key = (k) => "ef_lab_" + k;
+  CampUI.mount($("#lab-camp"), { call: LabCamp.call, toast, esc, ic, coin, now: LabCamp.now, today: LabCamp.today, token: () => null, me: () => LabCamp.ME, play: (n) => FX.play(n), hydrate: hydratePortraits,
+    face: (id, px) => `<span class="face has-fallback" style="width:${px}px;height:${px}px"><span class="fb">${head2d(labFace(id))}</span></span>`,
+    store: { get: (k) => localStorage.getItem(key(k)), set: (k, v) => localStorage.setItem(key(k), v), del: (k) => localStorage.removeItem(key(k)) },
+    wallet: () => { const w = $(".header .wallet"); if (w) w.innerHTML = purseHtml(); }, seen: () => {},
+    hero: async (id) => { if (!window.Arena3D?.supported?.()) return null; const url = await Arena3D.portrait("walker", id, labFace(id), { w: 120, h: 160, frame: "full" }); if (!url) return null; const img = new Image(); img.src = url; await img.decode(); return img; } });
+}
+const purseHtml = () => (V.tab === "camp" ? `<span class="cur" title="Efforts"><span class="cico">${coin()}</span>${fmt(L.wallet)}</span>` : `<span class="cur" title="Endeavours"><span class="cico">${gem()}</span>${fmt(gems(L.wallet))}</span><span class="cur" title="Efforts"><span class="cico">${coin()}</span>${L.wallet % PER_E()}</span>`);
 
 // ---------- This week: the table everything hangs off ----------
 function weekPanel() {
@@ -1011,6 +1030,9 @@ document.addEventListener("click", (e) => {
   if (d.move && V.raid) { G.raidMove(V.raid.R, "me", d.move); FX.play("tap"); return; }
   switch (d.act) {
     case "close-sheet": $("#sheet").hidden = true; break;
+    case "camp-day": { const r = LabCamp.nextDay(Number(d.n)); CampUI.load(); toast(`${r.e} for walking${r.pay ? `, ${r.pay} from the allotments` : ""}. ${r.kept}% stood`); break; }
+    case "camp-coins": L.wallet += 1000; save(); CampUI.load(); break;
+    case "camp-reset": LabCamp.reset(); L.wallet = window.Camp.START_EFFORTS; save(); localStorage.removeItem("ef_lab_campIntro"); CampUI.reset(); render(); break;
     case "mute": FX.setMuted(!FX.muted); render(); break;
     case "tax": startTax(Number(d.sec)); break;
     case "skip-tax": {

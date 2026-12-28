@@ -27,12 +27,25 @@ Out-walk your mates. A step-counting game for friend squads: steps are money, a 
 - **Signing in on another phone**: three ways, set up under Me → Signing in (Today nags until a player has one). **Fingerprint / Face ID** is a passkey for `effort-game.vercel.app`, synced to new phones by Google or Apple; the Android app uses it too, because `docs/.well-known/assetlinks.json` vouches for the app's signing key. **Email**: Supabase Auth sends an 8-digit code that proves the address, through Gmail SMTP set in the Supabase dashboard, with the Magic Link and Confirm signup templates showing `{{ .Token }}`. **Password**: squad code → tap your name → password; the `effort-auth` function keeps only a salted PBKDF2 hash, and five wrong tries pause sign-in for that account (15 minutes, then a day). A restore link can be pasted there too.
 - **Testing a fight early**: on `owner.html`, pick a squad and open a 15-minute test window. It opens the Taxman and a raid for that squad straight away, and it counts for real.
 
+## Last Light (camps) and Fitness
+
+- `docs/camp.js` holds every rule and the battle itself. The server and the phone run the same file, so a night replays exactly as it was scored. `docs/camp-art.js` draws it, `docs/camp-ui.js` is the screens, `supabase/functions/effort/camp_api.ts` is the server. Design: `plan/2026-12-28-last-light-design.md`.
+- A squad plays Last Light from `groups.camp_from` (a Monday). While it's empty they stay on the Taxman and the raids. People without a squad, and the welcome screen, go by `RULES.campsFrom` in `docs/game.js`.
+- To switch a squad: `update groups set camp_from = '<a Monday>' where code = '<code>'`. For new squads too: `alter table groups alter column camp_from set default '<that Monday>'`, and set `RULES.campsFrom` to match.
+- The horde runs from the scheduled job in `20261231_camp_night_job.sql`. If it's ever missed, the last three nights are run when someone opens the app.
+- `docs/fitness.js` and `supabase/functions/effort/fitness.ts` are the Fitness tab. Health readings are only stored after the player agrees, only they can see them, and "Stop and delete them" on that tab removes them.
+- Try it safely: the Lab's Camp tab is a practice camp kept on the phone. `cd dev && npm install && node server.mjs` runs the whole app with a made-up squad on http://localhost:5181/?me=tok1.
+- Changing a number that affects a battle? Put `VER` in `docs/camp.js` up by one. Older nights and raids keep their score but can't be replayed.
+- Tests: `node --test tests/*.test.mjs` (the real server code on a local database; run `npm install` in `dev/` once).
+- Release order: migrations, `camp.js` / `game.js` into `app_files`, `effort`, `effort-push`, the site, then the Android app.
+
 ## Deploying
 
-- **App and rules**: push to `main`. Open apps notice the new `app.js` and reload when nothing's in progress. The server picks up a changed `game.js`/`items.js` within 10 minutes.
-- **Server**: deploy `supabase/functions/effort` (all three `.ts` files) as the `effort` function with JWT verification off (the function does its own auth with player tokens).
+- **App and rules**: push to `main`. Open apps notice a new `app.js`, `game.js`, `camp.js`, `camp-ui.js` or `fitness.js` and reload when nothing's in progress. The server picks up a changed `game.js`/`items.js` within 10 minutes.
+- **Server**: deploy `supabase/functions/effort` (all its `.ts` files) as the `effort` function with JWT verification off (the function does its own auth with player tokens).
 - **Android app**: `android/` is Effort for Android: the game itself in a full-screen web view, plus what only an app can do (steps from Health Connect, short-video minutes from Usage access, a 6:45pm reminder, passkeys). It loads the game from the site, so game changes reach it as soon as the site is deployed. Changes to `android/` need a new build: run `./release-android.sh`, which builds and signs the next version on this laptop, puts it at `effort-game.vercel.app/effort-steps.apk` and bumps `docs/app-version.json`, so phones with the app show an Update banner. The signing key is `android/release.jks` + `android/keystore-password.txt` (not in git): keep a copy, since updates only install over builds signed with the same key.
-- **Game rules on the server**: `effort` and `effort-push` read `docs/game.js` and `docs/items.js` from the `app_files` table, not the website, so hosting problems can't break the server. After changing either file, upload it to `app_files` as well as deploying the site.
+- **Game rules on the server**: `effort` and `effort-push` read `docs/game.js`, `docs/items.js` and `docs/camp.js` from the `app_files` table, not the website, so hosting problems can't break the server. After changing any of them, upload it to `app_files` as well as deploying the site.
+- **Step sync rules**: `supabase/functions/effort/sync.ts`, tested with `node --test "tests/*.test.mjs"`. Release order: run `supabase/migrations/20261228_sync_health.sql`, deploy the `effort` function, then the site, then the Android app.
 - **Sign-in server**: deploy `supabase/functions/effort-auth` as `effort-auth`, JWT verification off.
 - **Notifications server**: deploy `supabase/functions/effort-push` (its `index.ts` and its copy of `rules.ts`) as `effort-push`, also with JWT verification off.
 
@@ -40,7 +53,7 @@ Out-walk your mates. A step-counting game for friend squads: steps are money, a 
 
 | What | iPhone | Android | Fallback |
 | --- | --- | --- | --- |
-| Steps | Shortcuts automation → `/log?t=TOKEN&steps=N` | Effort for Android (`android/`, one tap) → `/log`; HC Webhook → `/hc?t=TOKEN` also works | Me → Steps → Type them in |
+| Steps | Shortcut, run when an everyday app opens → `/days?t=TOKEN&d=2026-12-27=5781_2026-12-26=8216` (the last 7 days every time; the older today-only `/log?t=TOKEN&steps=N` still works) | Effort for Android (`android/`, one tap) → `POST /days` (back to the last confirmed day, up to 30); HC Webhook → `/hc?t=TOKEN` also works | Me → Steps → Type them in |
 | Scrolling | Shortcuts "App is Opened/Closed" automations → `/scroll?t=TOKEN&ev=open\|close` | Effort for Android (Usage access) → `/scroll`, or MacroDroid launch/close macros (same URLs), or Tasker → `/scroll?t=TOKEN&minutes=N` | Me → Scrolling → Type it in |
 
 Each player's own links are in the app under **Me → Steps / Scrolling**.

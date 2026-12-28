@@ -11,7 +11,7 @@ const PUSH = "https://nfsogyreyownlchwdnff.supabase.co/functions/v1/effort-push"
 const AUTH = "https://nfsogyreyownlchwdnff.supabase.co/functions/v1/effort-auth";
 // On Android in a browser: the Effort app does steps, scrolling and the evening pings with a tap each.
 function androidApp(t) {
-  return `<p class="small" style="margin-top:0">The Effort app syncs your steps and scrolling, and pings you when the Taxman's in.</p>
+  return `<p class="small" style="margin-top:0">The Effort app syncs your steps and scrolling, and pings you in the evening.</p>
     <a class="btn gold block" href="${STEPS_APK}">${ic("phone")} 1. Get the Effort app</a>
     <p class="tiny faint" style="margin:6px 2px 12px">Free, under 1 MB. Open the download and tap <b>Install</b>. If Android asks, allow installs from your browser. If Play Protect warns you, tap <b>More details → Install anyway</b>: it's our own app, it just isn't on the Play Store.</p>
     <a class="btn green block" href="${stepsAppLink(t)}">${ic("arrowRight")} 2. Open Effort in the app</a>
@@ -170,6 +170,7 @@ const S = {
 window.onEffortNative = (st) => {
   const synced = st.syncedAt && st.syncedAt !== S.native?.syncedAt;
   S.native = st;
+  if (S.tab === "fitness" && S.view === "main") window.Fitness?.redraw();
   if (!$("#sheet").hidden && S.sheetKind) setupSheet(S.sheetKind);
   else softRender();
   if (synced && S.view === "main") refresh(true);
@@ -188,6 +189,7 @@ window.onEffortSteps = (n) => {
 };
 // The Android back button: close a sheet, step back through the quiz, or go back to Today; otherwise leave the app.
 window.effortBack = () => {
+  if (window.CampUI?.back()) return true;
   if (window.EffortStory?.isOpen?.()) { EffortStory.close(); return true; }
   if (!$("#sheet").hidden) { closeSheet(); return true; }
   // In chat: close the search, then a reply or edit, then go to Today like the other tabs do.
@@ -216,7 +218,8 @@ async function load() {
   S.D = D;
   ANS[D.me.id] = answersOf(D.me);
   nat("setToken", S.token);
-  if (D.fight?.finished_at || (D.windows.tax.off && (["done", "live", "settling"].includes(D.raid?.status) || D.hunt?.done))) nat("taxDone", D.today.day);
+  if (D.camps?.on) { if (!nat("setCamps", true)) nat("taxDone", D.today.day); }
+  else if (D.fight?.finished_at || (D.windows.tax.off && (["done", "live", "settling"].includes(D.raid?.status) || D.hunt?.done))) nat("taxDone", D.today.day);
   if (D.squad) setTimeout(chatPrefetch, 800);
   for (const m of D.squad?.members || []) ANS[m.id] = answersOf(m);
   return D;
@@ -240,8 +243,9 @@ function signOut(msg) {
     const token = S.token;
     currentSub().then((sub) => sub && callPush("unsubscribe", { token, endpoint: sub.endpoint })).catch(() => {});
   }
-  if (S.D?.me) store.set("lastUser", { id: S.D.me.id, name: S.D.me.name, code: S.D.squad?.code || null, character: S.D.me.character || null });
+  if (S.D?.me) store.set("lastUser", { id: S.D.me.id, name: S.D.me.name, code: S.D.squad?.code || null, character: S.D.me.character ? { ...S.D.me.character, lean: undefined } : null });
   store.del("token"); store.del("pushSynced");
+  window.CampUI?.reset(); window.Fitness?.reset();
   nat("setToken", "");
   Object.assign(S, { token: null, D: null, view: "welcome" });
   history.replaceState(null, "", APP_URL);
@@ -259,11 +263,16 @@ const wearOf = (w) => {
 const gearLook = (g) => Object.fromEntries(G.SLOTS.filter((s) => g?.[s]).map((s) => [`_${s}`, g[s]]));
 const answersOf = (p) => ({ ...(p?.character && p.character.time ? p.character : Walker.fallbackAnswers(p?.id || "x")), ...wearOf(p?.wear), ...gearLook(p?.gear || p?.equipped) });
 const me = () => S.D.me;
+// The server works out other people's stats: what height and weight did to them isn't sent.
+const statsFor = (m) => m.stats || G.stats(m.character || {});
 const myStats = () => G.stats(me().character || {});
 const myClass = () => G.classOf(myStats());
 const level = () => G.levelOf(S.D.xp);
 const squad = () => S.D.squad;
 const squadAvgToday = () => { const m = squad()?.members || []; return m.length > 1 ? m.reduce((s, x) => s + x.todaySteps, 0) / m.length : 0; };
+// Last Light replaced the Taxman, the raids and the Hunt for this squad (or, for someone without one, for everyone).
+const campsOn = () => !!S.D?.camps?.on && !!window.CampUI;
+const newGame = () => (S.D ? campsOn() : !!G.RULES.campsFrom && new Date().toISOString().slice(0, 10) >= G.RULES.campsFrom);
 const taxSetup = () => G.taxmanSetup({ steps: S.D.today.steps, scrollMin: G.scrollCounted(S.D.today.steps, S.D.today.scroll, S.D.today.scrollLinked), stats: myStats(), equipped: me().gear, inv: S.D.inv, level: level(), squadAvg: squadAvgToday() });
 const weekRows = () => G.weekTable((squad()?.members || []).map((m) => ({ id: m.id, name: m.name, you: m.id === me().id, weekSteps: m.weekSteps, fresh: m.fresh, goalDays: m.goalDays })));
 const ledgerFor = (kind, ref) => S.D.ledger.find((r) => r.kind === kind && r.ref === ref);
@@ -358,16 +367,17 @@ async function keepPushAlive() {
   if (!sub || Notification.permission !== "granted") return;
   callPush("subscribe", { token: S.token, sub: sub.toJSON() }).then(() => store.set("pushSynced", S.D?.today.day || "")).catch(() => {});
 }
+const pingLabel = () => (newGame() ? "Ping me about the horde" : "Ping me when the Taxman's in");
 function pushBlock() {
   if (NATIVE) return S.native?.reminders
     ? `<div class="row spread" style="flex-wrap:wrap;gap:8px"><span class="chip green">${ic("bell")} Pings on</span><span class="row" style="gap:6px"><button class="btn xs" data-act="native-test">Send a test</button><button class="btn xs" data-act="native-reminders-off">Turn off</button></span></div>`
-    : `<button class="btn gold block" data-act="native-reminders-on">${ic("bell")} Ping me when the Taxman's in</button>`;
+    : `<button class="btn gold block" data-act="native-reminders-on">${ic("bell")} ${pingLabel()}</button>`;
   switch (S.push) {
     case "on": return `<div class="row spread" style="flex-wrap:wrap;gap:8px"><span class="chip green">${ic("bell")} Pings on</span><span class="row" style="gap:6px"><button class="btn xs" data-act="push-test">Send a test</button><button class="btn xs" data-act="push-off">Turn off</button></span></div>`;
     case "install": return `<div class="guide small">On iPhone, notifications only work from the Home Screen app: tap <b>Share</b> → <b>Add to Home Screen</b>, open Effort from there, then turn them on.</div>`;
     case "denied": return `<div class="guide small">Notifications are blocked. Allow them in your phone's settings, then come back.</div>`;
-    case "unsupported": return `<p class="small muted" style="margin:0">This browser can't do notifications. Use the calendar below.</p>`;
-    default: return `<button class="btn gold block" data-act="push-on">${ic("bell")} Ping me when the Taxman's in</button>`;
+    case "unsupported": return `<p class="small muted" style="margin:0">This browser can't do notifications.${newGame() ? "" : " Use the calendar below."}</p>`;
+    default: return `<button class="btn gold block" data-act="push-on">${ic("bell")} ${pingLabel()}</button>`;
   }
 }
 
@@ -422,8 +432,10 @@ function giftCheck() {
   });
 }
 function viewMain() {
+  // A camps squad with half the files (first open after a release, on a bad signal) must not fall back to the old game.
+  if (S.D.camps?.on && !window.CampUI) { $("#app").innerHTML = `<div class="stack"><section class="panel"><h2>That didn't load properly</h2><p>Part of the game didn't make it. Check your signal and try again.</p><button class="btn gold block" onclick="location.reload()">Reload</button></section></div>`; return; }
   const D = S.D, p = G.levelProgress(D.xp), cls = myClass();
-  const tabs = { today: tabToday, raid: tabRaid, journey: tabJourney, shop: tabShop, me: tabMe };
+  const tabs = { today: tabToday, fitness: tabFitness, raid: campsOn() ? tabCamp : tabRaid, journey: tabJourney, shop: tabShop, me: tabMe };
   if (!tabs[S.tab]) S.tab = "today";
   const html = `
     <header class="header">
@@ -437,6 +449,8 @@ function viewMain() {
   const app = $("#app");
   if (app.firstElementChild?.matches("header.header")) morph(app, html, 3);
   else { app.innerHTML = html; for (const c of app.children) stamp(c, 3); }
+  if (S.tab === "fitness") mountFit();
+  if (S.tab === "raid" && campsOn()) mountCamp();
   if (S.tab === "journey") mountRealm(); else { S.realm?.dispose?.(); S.realm = null; }
   giftCheck();
 }
@@ -446,6 +460,7 @@ function viewMain() {
 // can move straight away.
 function pendingToday() {
   if (!S.D?.today) return { n: 0, taxed: false, rate: 0 };
+  if (campsOn()) return { n: Math.max(0, Camp.pay(S.D.today.rawSteps) - (ledgerFor("walk", S.D.today.day)?.amount || 0)), taxed: true, rate: 0, steal: 0 };
   const T = taxSetup(), E = T.efforts, f = S.D.fight, st = taxState(), paid = ledgerFor("tax", S.D.today.day)?.amount || 0;
   if (f && st === "done") {
     const k = Number(f.knocked) || 0, net = E - Math.round(E * Number(f.rate) * (1 - k)) + Math.round(E * (Number(f.steal_pct) || 0));
@@ -464,13 +479,13 @@ function walletHtml() {
     </button>`;
 }
 function dockHtml(on) {
-  return `<nav class="dock"><div class="inner">${[["today", "Steps", "steps"], ["raid", "Fight", "sword"], ["journey", "Journey", "flag"], ["chat", "Chat", "chat"], ["shop", "Shop", "bag"]].map(([k, l, i]) =>
+  return `<nav class="dock"><div class="inner">${[["today", "Steps", "steps"], ["fitness", "Fitness", "heart"], ["raid", ...(campsOn() ? ["Camp", "camp"] : ["Fight", "sword"])], ["journey", "Journey", "flag"], ["chat", "Chat", "chat"], ["shop", "Shop", "bag"]].map(([k, l, i]) =>
       `<button data-tab="${k}" ${on === k ? 'aria-current="page"' : ""}>${ic(i)}${l}${dockDot(k)}</button>`).join("")}</div></nav>`;
 }
 // A dot on the dock when something's waiting: a fight is open (the Taxman, the Hunt or the raid).
 const fightOn = () => ["open", "live"].includes(taxState()) || ["open", "live"].includes(raidState()) || (S.D.hunt?.open && !S.D.hunt.done);
 function dockDot(tab) {
-  if (tab === "raid" && fightOn()) return '<i class="ping"></i>';
+  if (tab === "raid" && (campsOn() ? S.D.camps.unseen : fightOn())) return '<i class="ping"></i>';
   if (tab === "journey" && toClaim().length) return '<i class="ping"></i>';
   if (tab === "chat" && squad() && chatUnread()) return '<i class="ping"></i>';
   return "";
@@ -796,7 +811,7 @@ function toClaim() {
   for (const b of Z.bounties) if (b.done && !got.has(b.ref)) out.push({ what: "bounty", ref: b.ref });
   return out;
 }
-const affixLine = (Z) => { const A = G.affixInfo(Z.affix); return A ? `<span class="chip fogchip">${ic("eye")} ${esc(A.name)}: ${esc(A.what)}</span>` : ""; };
+const affixLine = (Z) => { const A = G.affixInfo(Z.affix); return A && !campsOn() ? `<span class="chip fogchip">${ic("eye")} ${esc(A.name)}: ${esc(A.what)}</span>` : ""; };
 const longDate = (day) => new Date(day + "T12:00:00Z").toLocaleDateString("en-GB", { weekday: "long", day: "numeric", month: "long" });
 // While a yearly event is on: its boss waits in Sunday's lobby.
 function eventCard() {
@@ -828,6 +843,23 @@ function realmPanel() {
     ${sq ? "" : `<p class="small muted" style="margin:10px 0 0">Join a squad to walk it together.</p>`}</section>`;
 }
 // Animate the squad's walk once per visit, then remember how far we've shown them.
+// ---------- Fitness: just for you (fitness.js draws it; the box below never changes, so it's never redrawn from here) ----------
+const tabFitness = () => '<div class="fit-root" aria-live="off"></div>';
+function mountFit() {
+  const el = $(".fit-root"); if (!el || !window.Fitness) return;
+  Fitness.mount(el, { call, toast, esc, ic, nat, token: () => S.token, today: () => S.D.today.day, platform: () => S.platform, native: () => (NATIVE ? S.native || {} : null), can: (fn) => typeof NATIVE?.[fn] === "function",
+    // Height and weight nudged (or stopped nudging) the class: fetch it and say what happened.
+    leaned: async (saved) => { const was = myClass().name; await refresh(true); const is = myClass().name; if (saved) toast(is === was ? `Saved. You're still a ${is}` : `Saved. You're a ${is} now`); else if (is !== was) toast(`You're a ${is} now`); } });
+}
+// ---------- Camp: Last Light (camp-ui.js draws it, camp.js has the rules) ----------
+const tabCamp = () => '<div class="camp-root" aria-live="off"></div>';
+function mountCamp() {
+  const el = $(".camp-root"); if (!el || !window.CampUI) return;
+  CampUI.mount(el, { call, toast, esc, ic, coin, face, store, now, token: () => S.token, me: () => me().id, today: () => S.D.today.day, play: (n) => FX.play(n), hydrate: hydratePortraits, purse: () => S.D.wallet, look: (id) => JSON.stringify(ANS[id] || 0),
+    wallet: (n) => { if (!S.D) return; if (pendingToday().n) return refresh(true); if (S.D.wallet !== n) { S.D.wallet = n; softRender(); } },
+    seen: () => { if (!S.D) return; if (S.D.camps) S.D.camps.unseen = false; softRender(); },
+    hero: async (id) => { if (!window.Arena3D?.supported?.() || !ANS[id]) return null; const url = await Arena3D.portrait("walker", id, ANS[id], { w: 120, h: 160, frame: "full" }); if (!url) return null; const img = new Image(); img.src = url; await img.decode(); return img; } });
+}
 function mountRealm() {
   const el = $(".realm-root");
   if (!el || !window.EffortRealms || el.dataset.mounted === el.dataset.realmSteps) return;
@@ -846,7 +878,7 @@ function tabJourney() {
       <p class="small muted" style="margin:0">${esc(C.blurb)}</p>
       ${affixLine(Z) ? `<div class="chips" style="margin-top:8px">${affixLine(Z)}</div>` : ""}
     </section>`;
-  if (Z.upcoming) return `${updateBanner()}${hero}${realmPanel()}<section class="panel"><p class="small muted" style="margin:0">The season starts ${longDate(Z.start)}: a story chapter a week and three bounties every Monday.${G.affixInfo(Z.affix) ? ` This season's twist: ${esc(G.affixInfo(Z.affix).name)}.` : ""}</p></section>`;
+  if (Z.upcoming) return `${updateBanner()}${hero}${realmPanel()}<section class="panel"><p class="small muted" style="margin:0">The season starts ${longDate(Z.start)}: a story chapter a week and three bounties every Monday.${G.affixInfo(Z.affix) && !campsOn() ? ` This season's twist: ${esc(G.affixInfo(Z.affix).name)}.` : ""}</p></section>`;
   const firstLocked = C.chapters.findIndex((_, i) => !Z.chapters.includes(i + 1));
   const hidden = firstLocked < 0 ? 0 : C.chapters.length - firstLocked - 1;
   const chapters = C.chapters.slice(0, firstLocked < 0 ? undefined : firstLocked + 1).map((ch, i) => {
@@ -896,7 +928,7 @@ function tabJourney() {
 }
 function setNote() {
   const Z = season(), set = Z && I.SETS[Z.set];
-  return set ? `<p class="small muted" style="margin:0 0 10px">Any class. ${esc(set.what)}. On sale until ${longDate(Z.end)}.</p>` : "";
+  return set ? `<p class="small muted" style="margin:0 0 10px">Any class. ${campsOn() ? "" : `${esc(set.what)}. `}On sale until ${longDate(Z.end)}.</p>` : "";
 }
 function chapterSheet(k) {
   const Z = season(), C = seasonContent(); if (!Z || !C?.chapters[k - 1]) return;
@@ -1061,11 +1093,11 @@ function weekPanel() {
           <span class="wface">${face(r.id, 36)}</span>
           <span class="grow" style="min-width:0"><b>${esc(r.you ? "You" : r.name)}</b>${t === "top" ? '<span class="chip gold">Top walker</span>' : t === "last" ? '<span class="chip red">Dead weight</span>' : by === "week" && r.fresh ? '<span class="chip">New</span>' : ""}
             <i class="wbar"><s style="width:${(val(r) / top) * 100}%"></s></i>
-            <small class="pw ${r.stride > 1 ? "up" : r.stride < 1 ? "down" : ""}">×${r.stride.toFixed(2)} raid power</small></span>
+            ${campsOn() ? "" : `<small class="pw ${r.stride > 1 ? "up" : r.stride < 1 ? "down" : ""}">×${r.stride.toFixed(2)} raid power</small>`}</span>
           <span class="lbn"><b class="num">${fmt(val(r))}</b><small>${{ today: "today", week: "this week", all: "all time" }[by]}</small>${by === "week" && r.lost ? `<small class="cut-t">${ic("bolt")}−${fmt(r.lost)}</small>` : ""}</span>
         </button>`; }).join("")}</div>
       <button class="invite-row" data-act="invite">${ic("share")}<span class="grow">Invite to ${esc(squad().name)}</span><span class="small muted">Code</span><b class="code-chip">${squad().code}</b></button>
-      <p class="tiny faint" style="margin:10px 0 0">Raid power: your steps ÷ the average of whoever's raiding (×${G.RULES.strideMin}–×${G.RULES.strideMax}). Raid loot splits by damage × raid power. Sunday: the bottom walker pays the top walker ${Math.round(G.RULES.slackerTax * 100)}% of their week.</p>
+      ${campsOn() ? "" : `<p class="tiny faint" style="margin:10px 0 0">Raid power: your steps ÷ the average of whoever's raiding (×${G.RULES.strideMin}–×${G.RULES.strideMax}). Raid loot splits by damage × raid power. Sunday: the bottom walker pays the top walker ${Math.round(G.RULES.slackerTax * 100)}% of their week.</p>`}
     </section>`;
 }
 function noSquadPanel() {
@@ -1158,7 +1190,7 @@ function testEndCard() {
 }
 // Home: steps first. Yours today (with this week and all time), one line for whatever's on, then everyone's.
 function tabToday() {
-  return `${updateBanner()}${stepsHero()}${nowStrip()}${weekPanel()}`;
+  return `${updateBanner()}${shortcutNudge()}${stepsHero()}${nowStrip()}${weekPanel()}`;
 }
 function stepsHero() {
   const t = S.D.today, wk = weekDays(me().id).reduce((a, d) => a + d.counted, 0), all = S.D.allTime?.steps ?? 0;
@@ -1166,7 +1198,7 @@ function stepsHero() {
       <button class="sh-main" data-act="steps-week" aria-label="Your week">
         <span class="caps">${ic("steps")} Today</span>
         <b class="sh-n num">${fmt(t.steps)}</b>
-        ${t.debt ? `<span class="small"><s class="was">${fmt(t.rawSteps)}</s> <span class="cut-t">−${fmt(t.debt)} paralysed</span></span>` : `<span class="small muted">${fmt(G.effortsFromSteps(t.steps))} Efforts earned</span>`}
+        ${t.debt ? `<span class="small"><s class="was">${fmt(t.rawSteps)}</s> <span class="cut-t">−${fmt(t.debt)} paralysed</span></span>` : `<span class="small muted">${fmt(campsOn() ? Camp.pay(t.rawSteps) : G.effortsFromSteps(t.steps))} Efforts earned</span>`}
       </button>
       <div class="sh-row"><button data-act="steps-week"><small>This week</small><b class="num">${fmt(wk)}</b></button><button data-act="steps-week"><small>All time</small><b class="num">${fmt(all)}</b></button></div>
       <div class="row" style="flex-wrap:wrap;gap:6px;margin-top:10px">${syncChip()}</div>
@@ -1174,6 +1206,7 @@ function stepsHero() {
 }
 // What's on right now, in one line; the fights themselves are on the Fight tab.
 function nowStrip() {
+  if (campsOn()) return `<button class="panel nowstrip ${S.D.camps.unseen ? "hot" : ""}" data-tab="raid">${ic(S.D.camps.unseen ? "camp" : "clock")}<span class="grow">${S.D.camps.unseen ? "Last night's in. See how your camp did" : "Horde at 10pm. Is your camp ready?"}</span>${ic("arrowRight")}</button>`;
   const tx = taxState(), rs = raidState(), H = S.D.hunt, pct = Math.round(taxSetup().taxRate * 100);
   const [txt, hot] = rs === "live" ? ["The raid's on", 1] : rs === "open" ? ["Raid lobby's open till 11pm", 1]
     : ["open", "live"].includes(tx) ? [`The Taxman's in till 11pm · wants ${pct}%`, 1] : H?.open && !H.done ? ["Midweek Hunt's on till 11pm", 1]
@@ -1207,7 +1240,7 @@ const barPct = (v, max) => `${Math.min(100, (Math.max(0, v || 0) / max) * 100).t
 function squadAverage() {
   const ms = squad()?.members || [];
   if (ms.length < 2) return null;
-  const gs = ms.map((m) => (m.id === me().id ? G.loadout(myStats(), me().gear, S.D.inv) : G.loadout(G.stats(m.character || {}), m.gear, {})).g);
+  const gs = ms.map((m) => (m.id === me().id ? G.loadout(myStats(), me().gear, S.D.inv) : G.loadout(statsFor(m), m.gear, {})).g);
   return Object.fromEntries(G.STATS.map(({ id }) => [id, gs.reduce((a, g) => a + (g[id] || 0), 0) / gs.length]));
 }
 function statRows(st, gear = me().gear, inv = S.D.inv) {
@@ -1224,7 +1257,7 @@ function raidPreview() {
   const sq = squad(), T = weekRows();
   const members = sq.members.map((m) => {
     const row = T.rows.find((r) => r.id === m.id);
-    return { id: m.id, name: m.name, stats: G.stats(m.character || {}), equipped: m.id === me().id ? me().gear : m.gear, inv: m.id === me().id ? S.D.inv : {}, weekSteps: m.weekSteps, stride: row.stride, title: row.title };
+    return { id: m.id, name: m.name, stats: statsFor(m), equipped: m.id === me().id ? me().gear : m.gear, inv: m.id === me().id ? S.D.inv : {}, weekSteps: m.weekSteps, stride: row.stride, title: row.title };
   });
   return G.raidCreate(members, { seed: 1, tier: raidTier(), enraged: !goalNow().met });
 }
@@ -1330,7 +1363,15 @@ function howRaids() {
 // upgrade `up` (what you own it at, or +0) in place of whatever's in its slot, and what you do now.
 const dpsNow = () => (G.gearDps ? G.gearDps(myStats(), me().gear, S.D.inv) : 0);
 const dpsWith = (item, up) => (G.gearDps ? G.gearDps(myStats(), { ...me().gear, [item.slot]: item.id }, { ...S.D.inv, [item.id]: up ?? S.D.inv[item.id] ?? 0 }) : 0);
+// With camps open, gear does one thing: your walker on the roof hits harder, by up to 20% (Camp.gearFor).
+const roofWith = (gear, inv = S.D.inv) => Camp.gearFor(G.loadout(myStats(), gear, inv).points);
+const roofGain = (item, up) => roofWith({ ...me().gear, [item.slot]: item.id }, { ...S.D.inv, [item.id]: up ?? S.D.inv[item.id] ?? 0 });
+const perkOf = (item) => (campsOn() ? "" : item.perk ? perkText(item.perk) : item.set ? I.SETS[item.set]?.what || "" : "");
 function dpsMeter(item, up) {
+  if (campsOn()) {
+    const v = roofGain(item, up), d = v - roofWith(me().gear), on = me().gear[item.slot] === item.id && up == null;
+    return `<div class="dps">${ic("sword")}<span class="n">+${v}%</span>hits${on ? '<span class="d eq">wearing</span>' : d ? `<span class="d ${d > 0 ? "up" : "down"}">${d > 0 ? "+" : "−"}${Math.abs(d)}</span>` : ""}</div>`;
+  }
   if (!G.gearDps) return "";
   const v = dpsWith(item, up), d = v - dpsNow(), on = me().gear[item.slot] === item.id && up == null;
   return `<div class="dps">${ic("sword")}<span class="n">${fmt(v)}</span>DPS${on ? `<span class="d eq">wearing</span>` : `<span class="d ${d > 0 ? "up" : d < 0 ? "down" : "eq"}">${d > 0 ? "+" : ""}${fmt(d)}</span>`}</div>`;
@@ -1345,7 +1386,7 @@ function itemCard(item, { deal = false } = {}) {
       ${locked ? `<span class="lockover">${ic("lock")}</span>` : ""}</div>
     <div class="meta"><h4>${esc(item.name)}</h4>
       <div class="stats">${Object.entries(st).map(([k, v]) => `<span class="st" style="color:${STAT_LOOK[k][1]}">${ic(STAT_LOOK[k][0])}+${v}</span>`).join("")}</div>${locked ? "" : dpsMeter(item)}</div>
-    ${item.perk ? `<div class="perk">${esc(perkText(item.perk))}</div>` : item.set ? `<div class="perk">${esc(I.SETS[item.set]?.what || "")}</div>` : "<div></div>"}
+    ${perkOf(item) ? `<div class="perk">${esc(perkOf(item))}</div>` : "<div></div>"}
     <div class="foot">${gone ? `<span class="buy">${G.seasonById(item.season) && S.D.today.day < G.seasonById(item.season).start ? `From ${new Date(G.seasonById(item.season).start + "T12:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "short" })}` : "Gone"}</span>` : locked ? `<span class="buy">Level ${t.lvl}</span>` : own ? `<span class="buy owned">${on ? "Equipped" : "Owned"}</span>` : `<span class="buy ${S.D.wallet < price ? "poor" : ""}">${coin(18)}${fmt(price)}</span>`}</div>
   </button>`;
 }
@@ -1354,6 +1395,7 @@ function swapLine(item) {
   const gear = me().gear, inv = S.D.inv, st = myStats();
   const now = G.loadout(st, gear, inv).g, then = G.loadout(st, { ...gear, [item.slot]: item.id }, { ...inv, [item.id]: inv[item.id] || 0 }).g;
   const flip = item.flip ? `<span class="tiny faint" style="display:block;margin-top:3px">Follows your best class stat.</span>` : "";
+  if (campsOn()) return `<div class="swapline">Gear makes your walker on the camp roof hit harder, 20% at most. ${gear[item.slot] === item.id ? `What you're wearing adds up to ${roofWith(gear)}%.` : `With this on you'd be at ${roofGain(item)}%, from ${roofWith(gear)}% now.`}</div>`;
   if (gear[item.slot] === item.id) return flip ? `<div class="swapline">${flip}</div>` : "";
   const dh = Math.round((G.hitIndex(then) / G.hitIndex(now) - 1) * 100), dhp = G.edges(then).hp - G.edges(now).hp;
   const sg = (n, u = "") => `<b class="${n > 0 ? "up" : n < 0 ? "down" : ""}">${n > 0 ? "+" : ""}${n}${u}</b>`;
@@ -1491,7 +1533,7 @@ function stepsSheet(id = me().id) {
     row && `<div class="tile gold"><div class="k">${ic("trophy")} Rank</div><div class="v">#${T.rows.indexOf(row) + 1}<small>of ${T.rows.length}</small></div></div>`,
     `<div class="tile"><div class="k">${ic("steps")} Daily average</div><div class="v num">${fmt(counted / Math.max(1, past.length))}</div></div>`,
     A.best ? `<div class="tile green"><div class="k">${ic("star")} Best day ever</div><div class="v num">${fmt(A.best)}<small>${new Date(A.bestDay + "T12:00:00Z").toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" })}</small></div></div>` : "",
-    row && `<div class="tile cyan"><div class="k">${ic("bolt")} Raid power</div><div class="v">×${row.stride.toFixed(2)}</div></div>`,
+    row && !campsOn() && `<div class="tile cyan"><div class="k">${ic("bolt")} Raid power</div><div class="v">×${row.stride.toFixed(2)}</div></div>`,
   ].filter(Boolean).join("");
   const bars = days.map((d) => `<div class="sw-col${d.day === today ? " now" : d.future ? " later" : ""}">
       <div class="sw-bar" style="height:${d.future ? 0 : Math.max(2, (d.raw / top) * 100)}%">${d.lost ? `<i class="sw-lost" style="height:${(d.lost / d.raw) * 100}%"></i>` : ""}</div>
@@ -1769,21 +1811,21 @@ function itemSheet(id, deal) {
   const inv = S.D.inv, t = G.tierOf(item.tier), up = inv[id] || 0, own = id in inv, on = me().gear[item.slot] === id, wallet = S.D.wallet;
   const locked = !own && t.lvl > level(), price = G.priceOf(item, deal), cls = item.cls ? I.CLASSES.find((c) => c.id === item.cls) : null;
   const st = G.itemStats(item, up, myStats()), next = G.itemStats(item, up + 1, myStats()), cost = G.upgradeCost(item, up, S.D.squad?.den?.levels), maxed = up >= G.RULES.upgradeMax;
-  const sellFor = own ? G.sellPrice(S.D.paid?.[id]) : 0;
+  const sellFor = own && !S.D.keepsakes?.includes(id) ? G.sellPrice(S.D.paid?.[id]) : 0;
   openSheet(`<div class="row spread" style="margin-bottom:10px"><span class="chip" style="background:color-mix(in srgb, ${t.color} 30%, transparent);border-color:${t.color};color:#fff">${t.label}${cls ? ` · ${esc(cls.name)}` : " · Any class"} · ${esc(item.slot)}</span><button class="iconbtn" data-act="close-sheet" aria-label="Close">${ic("close")}</button></div>
     <div class="bigart"><div class="art">${itemArt(item)}</div>${up ? `<span class="upb">+${up}</span>` : ""}</div>
     <h2 class="ol-sm">${esc(item.name)}</h2>
     <p class="flavour">${esc(item.text)}</p>
     <div class="tiles">${Object.entries(st).map(([k, v]) => `<div class="tile"><div class="k" style="color:${STAT_LOOK[k][1]}">${ic(STAT_LOOK[k][0])} ${statLabel(k)}</div><div class="v">+${v}${own && !maxed ? `<small>→ +${next[k]}</small>` : ""}</div></div>`).join("")}</div>
     ${dpsMeter(item)}
-    ${item.perk ? `<div class="perkbox">${ic("star")}<span>${esc(perkText(item.perk))}</span></div>` : ""}
+    ${item.perk && !campsOn() ? `<div class="perkbox">${ic("star")}<span>${esc(perkText(item.perk))}</span></div>` : ""}
     ${swapLine(item)}
-    ${item.set ? `<div class="perkbox">${ic("star")}<span>${esc(I.SETS[item.set]?.name || "")}. ${esc(I.SETS[item.set]?.what || "")}</span></div>` : ""}
+    ${item.set && !campsOn() ? `<div class="perkbox">${ic("star")}<span>${esc(I.SETS[item.set]?.name || "")}. ${esc(I.SETS[item.set]?.what || "")}</span></div>` : ""}
     <div class="btn-row" style="margin-top:12px">
       ${!own && !G.onSale(item, S.D.today.day) ? `<button class="btn block" disabled>${G.seasonById(item.season) && S.D.today.day < G.seasonById(item.season).start ? `On sale from ${longDate(G.seasonById(item.season).start)}` : "Only sold during its season"}</button>` : locked ? `<button class="btn block" disabled>${ic("lock")} Unlocks at level ${t.lvl}</button>`
         : !own ? `<button class="btn green xl block" data-buy="${id}" data-deal="${deal ? 1 : ""}" ${wallet < price ? "disabled" : ""}>Buy ${priceTag(price)}</button>`
         : `${on ? `<button class="btn" data-unequip="${item.slot}">Take off</button>` : `<button class="btn blue" data-equip="${id}">Equip</button>`}
-           ${maxed ? `<button class="btn" disabled>Max level</button>` : `<button class="btn gold" data-upgrade="${id}" ${wallet < cost ? "disabled" : ""}>${ic("upgrade")} +${up + 1} <small>(+${fmt(dpsWith(item, up + 1) - dpsWith(item, up))} DPS)</small> ${priceTag(cost)}</button>`}`}
+           ${maxed ? `<button class="btn" disabled>Max level</button>` : `<button class="btn gold" data-upgrade="${id}" ${wallet < cost ? "disabled" : ""}>${ic("upgrade")} +${up + 1} ${campsOn() ? "" : `<small>(+${fmt(dpsWith(item, up + 1) - dpsWith(item, up))} DPS)</small>`} ${priceTag(cost)}</button>`}`}
     </div>
     ${own && sellFor ? `<button class="btn sm block" style="margin-top:10px" data-sell="${id}">Sell to the shop ${priceTag(sellFor)}</button>
       <p class="tiny faint" style="text-align:center;margin:6px 0 0">${Math.round(G.RULES.sellBack * 100)}% of ${S.D.won?.includes(id) ? `its ${fmt(S.D.paid[id])} shop price (from a bucket)` : `the ${fmt(S.D.paid[id])} you spent on it`}${up ? ", upgrades included" : ""}.</p>` : ""}
@@ -1798,7 +1840,7 @@ function gearPicker(slot) {
       const st = G.itemStats(it, S.D.inv[it.id] || 0, myStats()), t = G.tierOf(it.tier);
       return `<button class="gp ${it.id === on ? "on" : ""}" style="--rc:${t.color}" data-act="gear-wear" data-id="${it.id}">
         <span class="art">${itemArt(it)}</span>
-        <span class="grow"><b>${esc(it.name)}${S.D.inv[it.id] ? ` +${S.D.inv[it.id]}` : ""}</b><small>${Object.entries(st).map(([k, v]) => `+${v} ${statLabel(k).toLowerCase()}`).join(" · ")}${it.perk ? ` · ${esc(perkText(it.perk))}` : ""}</small></span>
+        <span class="grow"><b>${esc(it.name)}${S.D.inv[it.id] ? ` +${S.D.inv[it.id]}` : ""}</b><small>${Object.entries(st).map(([k, v]) => `+${v} ${statLabel(k).toLowerCase()}`).join(" · ")}${it.perk && !campsOn() ? ` · ${esc(perkText(it.perk))}` : ""}</small></span>
         ${it.id === on ? `<span class="chip green">${ic("check")} On</span>` : ""}</button>`;
     }).join("")}</div>` : `<p class="small muted">You don't own a ${slot} yet. The shop has plenty.</p>`}
     ${on ? `<button class="btn block" style="margin-top:10px" data-act="gear-off" data-slot="${slot}">Take it off</button>` : ""}`);
@@ -1825,21 +1867,21 @@ function tabMe() {
     </section>
     <section class="panel">
       <div class="ptitle"><span class="ic-badge green">${ic("steps")}</span><h2 class="ol-sm">Steps</h2><span class="side chip ${m.steps_synced_at ? "green" : "red"}">${m.steps_synced_at ? `Synced ${ago(m.steps_synced_at)}` : "Not syncing"}</span></div>
-      <p class="small muted" style="margin:0 0 10px">${m.steps_synced_at ? `From ${esc(/^android-(app|hc)$/.test(m.steps_source || "") ? "the Effort app" : m.steps_source === "android" || /health/.test(m.steps_source || "") ? "HC Webhook" : m.steps_source === "manual" ? "typing them in" : "your iPhone Shortcut")}. Today so far: ${fmt(S.D.today.rawSteps)}.` : "Set it up once and your steps sync by themselves."}</p>
+      <p class="small muted" style="margin:0 0 10px">${m.steps_synced_at ? `From ${esc(/^android-(app|hc)$/.test(m.steps_source || "") ? "the Effort app" : m.steps_source === "android" || /health/.test(m.steps_source || "") ? "HC Webhook" : m.steps_source === "manual" ? "typing them in" : m.steps_source === "ios-days" ? "your iPhone Shortcut, seven days at a time" : "your old iPhone Shortcut")}. Today so far: ${fmt(S.D.today.rawSteps)}.` : "Set it up once and your steps sync by themselves."}</p>
       <div class="btn-row"><button class="btn sm green" data-act="setup-steps">${ic("refresh")} Set up sync</button></div>
     </section>
     <section class="panel">
       <div class="ptitle"><span class="ic-badge blue">${ic("phone")}</span><h2 class="ol-sm">Scrolling</h2><span class="side chip ${S.D.today.scrollLinked ? "green" : "red"}">${S.D.today.scrollLinked ? `${S.D.today.scroll ?? 0} min today` : "Not linked"}</span></div>
-      <p class="small muted" style="margin:0 0 10px">${G.scrollBudget(S.D.today.steps)} min free today. Over that, the Taxman takes more.${S.D.today.scrollLinked ? "" : ` <b>Not linked: counts as ${G.RULES.unlinkedOverMin} min over.</b>`}</p>
+      <p class="small muted" style="margin:0 0 10px">${G.scrollBudget(S.D.today.steps)} min free today. ${campsOn() ? "Stay inside it and tonight's horde is a tenth smaller." : `Over that, the Taxman takes more.${S.D.today.scrollLinked ? "" : ` <b>Not linked: counts as ${G.RULES.unlinkedOverMin} min over.</b>`}`}</p>
       <div class="btn-row"><button class="btn sm blue" data-act="setup-scroll">${ic("refresh")} ${S.D.today.scrollLinked ? "Tracking setup" : "Link my apps"}</button></div>
     </section>
     ${wardrobePanel()}
     <section class="panel">
       <div class="ptitle"><span class="ic-badge">${ic("bell")}</span><h2 class="ol-sm">Reminders</h2></div>
-      <p class="small muted" style="margin:0 0 10px">A ping at 6pm, and at 9pm if you haven't fought the Taxman.</p>
+      <p class="small muted" style="margin:0 0 10px">${campsOn() ? "8am: how last night went. 9pm: an hour till the horde, so there's time to fix a wall." : "A ping at 6pm, and at 9pm if you haven't fought the Taxman."}</p>
       ${pushBlock()}
-      <span class="field-label">Or put them in your calendar</span>
-      ${reminderButtons()}
+      ${campsOn() ? "" : `<span class="field-label">Or put them in your calendar</span>
+      ${reminderButtons()}`}
     </section>
     <section class="panel">
       <div class="ptitle"><span class="ic-badge blue">${ic("squad")}</span><h2 class="ol-sm">${sq ? esc(sq.name) : "Squad"}</h2>${sq ? `<span class="side chip">${sq.code}</span>` : ""}</div>
@@ -1890,7 +1932,7 @@ function nativeSetup(kind) {
     if (st.health === "none") return `<div class="guide small">This phone doesn't have Health Connect, which is how Android shares steps. Type your steps in from <b>Me → Steps</b> instead.</div>`;
     if (st.health === "update") return `<p class="small muted" style="margin:0 0 10px">Android shares steps through Google's Health Connect. Get it (free), then come back and allow steps.</p><button class="btn gold block" data-act="native-steps">${ic("steps")} Get Health Connect</button>`;
     if (st.steps) return `${done(st.todaySteps >= 0 ? `Steps on · ${fmt(st.todaySteps)} today` : "Steps on")}<button class="btn xs" data-act="native-sync">${ic("refresh")} Sync now</button></div>
-      <p class="tiny faint" style="margin:8px 0 0">${st.syncedAt ? `Synced ${ago(new Date(st.syncedAt).toISOString())}. ` : ""}It syncs every 15 minutes by itself.${st.error ? ` <span style="color:var(--red)">${esc(st.error)}</span>` : ""}</p>`;
+      <p class="tiny faint" style="margin:8px 0 0">${st.syncedAt ? `Synced ${ago(new Date(st.syncedAt).toISOString())}. ` : ""}It syncs every 15 minutes by itself, and fills in any days it missed.${st.error ? ` <span style="color:var(--red)">${esc(st.error)}</span>` : ""}</p>${keepSyncing(st)}`;
     return `<button class="btn gold block" data-act="native-steps">${ic("steps")} Allow steps</button><p class="tiny faint" style="margin:6px 2px 0">Android asks once. Effort only reads your step count. Samsung Health? Also turn on <b>Settings → Health Connect</b> in Samsung Health.</p>`;
   }
   if (st.scroll) return `${done("Scroll tracking on")}</div><p class="tiny faint" style="margin:8px 0 0">Counts minutes in TikTok, Instagram, Snapchat and Facebook. YouTube doesn't count.</p>`;
@@ -1898,8 +1940,25 @@ function nativeSetup(kind) {
 }
 
 // Which phone the setup guide is showing.
+// Android stops apps in the background to save battery, which is the usual reason a phone goes quiet. Older builds of
+// the app don't report this, so they show nothing.
+function keepSyncing(st) {
+  const rows = [];
+  if (st.background === false) rows.push(`<button class="btn gold block" style="margin-top:12px" data-act="native-steps">${ic("steps")} Sync in the background</button>
+    <p class="tiny faint" style="margin:6px 2px 0">In Health Connect, turn on <b>Access data in the background</b>.</p>`);
+  if (st.battery === false) rows.push(`<button class="btn blue block" style="margin-top:12px" data-act="native-battery">${ic("bolt")} Stop Android pausing the sync</button>
+    <p class="tiny faint" style="margin:6px 2px 0">Tap <b>Allow</b> on Android's question. On Samsung, also check Effort isn't in <b>Settings → Battery → Background usage limits → Sleeping apps</b>.</p>`);
+  return rows.join("");
+}
+// The first iPhone Shortcut only sent today's steps, so a run the phone skipped lost the day. These need the new one.
+const oldShortcut = () => !NATIVE && me()?.platform === "ios" && me()?.steps_source === "shortcut";
+const shortcutNudge = () => !oldShortcut() ? "" : `<section class="panel update">
+    <div class="ptitle"><span class="ic-badge">${ic("steps")}</span><h2 class="ol-sm">Your step sync misses days</h2></div>
+    <p class="small muted" style="margin:0 0 10px">The new Shortcut sends the last seven days every time, so a missed day fills itself in. It takes about five minutes to swap.</p>
+    <button class="btn gold block" data-act="setup-steps">${ic("refresh")} Fix my sync</button>
+  </section>`;
 const setupPlat = () => S.setupPlatform || me()?.platform || S.platform;
-// iPhone: no App Store app, so Effort lives on the Home Screen, and a Shortcut sends the steps by itself.
+// iPhone: no App Store app, so Effort lives on the Home Screen, and a Shortcut sends the last week's steps by itself.
 function iphoneHome(kind) {
   const t = S.token, box = (url) => `<div class="copybox"><code>${esc(url)}</code><button class="btn xs" data-copy="${esc(url)}">${ic("copy")} Copy</button></div>`;
   if (kind !== "steps") return `<p class="small" style="margin-top:0">Two automations tell Effort when TikTok or Instagram opens and closes, and Effort works out the minutes.</p>
@@ -1917,17 +1976,23 @@ function iphoneHome(kind) {
       <li>Open <b>Effort</b> from your Home Screen from now on. It opens full screen like an app.</li>
     </ol>`}
     <span class="field-label">2 · Turn on the evening pings</span>
-    <p class="small" style="margin:0">In the Home Screen app: <b>Me → Reminders → Ping me when the Taxman's in</b>. iPhones only allow notifications from Home Screen apps.</p>
-    <span class="field-label">3 · Sync your steps automatically</span>
-    <p class="small" style="margin:0 0 8px">A one-time Shortcut. After this it runs on its own.</p>
+    <p class="small" style="margin:0">In the Home Screen app: <b>Me → Reminders → ${pingLabel()}</b>. iPhones only allow notifications from Home Screen apps.</p>
+    <span class="field-label">3 · Make the Shortcut</span>
+    <p class="small" style="margin:0 0 8px">It sends your last seven days each time, so a day your phone skips fills in on the next run.${oldShortcut() ? " <b>Delete the old Effort Steps first</b>, and its automations." : ""}</p>
     <ol class="steps-list">
       <li>Open <b>Shortcuts</b>, tap <b>+</b>, and name it <b>Effort Steps</b> (exactly that, so the app's Sync button can run it).</li>
-      <li>Add <b>Find Health Samples</b>: Type <b>Steps</b>, filter <b>Start Date is today</b>, <b>Group By: Day</b>.</li>
-      <li>Add <b>Calculate Statistics</b> → <b>Sum</b>.</li>
-      <li>Add <b>Get Contents of URL</b> and paste:${box(`${API}/log?t=${t}&steps=`)}then tap the end of it and insert the <b>Statistics</b> variable.</li>
-      <li>Tap ▶︎ to test. You should see "✅ … steps logged".</li>
-      <li>In the <b>Automation</b> tab: <b>+</b> → <b>Time of Day</b> → <b>17:50</b>, <b>Daily</b>, <b>Run Immediately</b> → <b>Effort Steps</b>. That's your steps in before the Taxman opens.</li>
-      <li>Make two more for <b>13:00</b> and <b>23:50</b>, so the squad table stays live and the whole day counts.</li>
+      <li>Add <b>Find Health Samples</b>. Set Type to <b>Steps</b>, the filter to <b>Start Date · is in the last · 7 · days</b>, and <b>Group By</b> to <b>Day</b>.</li>
+      <li>Add <b>Repeat with Each</b>. It should pick up <b>Health Samples</b> by itself.</li>
+      <li>Inside the repeat, add <b>Text</b> with <b>Repeat Item</b>, then <b>=</b>, then <b>Repeat Item</b> again, no spaces. Tap the first one and choose <b>Start Date</b>, Date Format <b>Custom</b>, and paste:${box("yyyy-MM-dd")}Tap the second one and choose <b>Value</b>.</li>
+      <li>Under <b>End Repeat</b>, add <b>Combine Text</b>: combine <b>Repeat Results</b> with <b>Custom</b>, and type an underscore: <b>_</b></li>
+      <li>Add <b>Get Contents of URL</b> and paste:${box(`${API}/days?t=${t}&d=`)}then tap the end of it and insert <b>Combined Text</b>.</li>
+      <li>Tap ▶︎, and allow Health when it asks. You should see a ✅ with the days it sent.</li>
+    </ol>
+    <span class="field-label">4 · Make it run by itself</span>
+    <p class="small" style="margin:0 0 8px">An iPhone keeps Health locked while the screen's locked, so the best moment is when you open an app.</p>
+    <ol class="steps-list">
+      <li>In <b>Automation</b>: <b>+</b> → <b>App</b>. Choose one or two you open every day, like WhatsApp. Tick <b>Is Opened</b> and <b>Run Immediately</b>, with <b>Notify When Run</b> off. Then pick <b>Effort Steps</b>.</li>
+      <li>As a backup: <b>+</b> → <b>Time of Day</b> → a time you're usually on your phone in the evening, <b>Daily</b>, <b>Run Immediately</b> → <b>Effort Steps</b>.</li>
     </ol>`;
 }
 function setupBody(kind) {
@@ -1952,7 +2017,7 @@ function setupSheet(kind) {
 function profileSheet(id) {
   const x = squad()?.members.find((m) => m.id === id);
   if (!x) return;
-  const you = id === me().id, st = G.stats(x.character || {}), cls = G.classOf(st);
+  const you = id === me().id, st = statsFor(x), cls = G.classOf(st);
   const row = weekRows().rows.find((r) => r.id === id), gear = you ? me().gear : x.gear || {};
   // Best spot from their stats with gear on; if they've picked somewhere else, say so too.
 
@@ -1962,12 +2027,12 @@ function profileSheet(id) {
       <div class="walker-big has-fallback"><span class="fb">${Walker.svg(ANS[id], { mood: "fresh", label: `${x.name}'s walker` })}</span>${portraitImg("walker", id, { w: 340, h: 400 })}</div>
       <div class="row" style="justify-content:center;flex-wrap:wrap;gap:6px;margin-top:10px"><span class="chip gold">${esc(cls.name)}</span>${titleOf(you ? me() : x) ? `<span class="chip">${ic("crown")} ${esc(titleOf(you ? me() : x))}</span>` : ""}<span class="chip">Level ${x.level}</span></div>
       <p class="tiny faint" style="text-align:center;margin:8px 0 12px">${esc(cls.blurb)}</p>
-      <div class="special-card" style="--sc:${SPECIAL_COL[cls.id] || "#ffd166"};margin-bottom:12px"><span class="si">${ic(G.specialOf({ cls: cls.id }).icon)}</span><span><small>Class special</small><b>${esc(G.specialOf({ cls: cls.id }).name)}</b><span>${esc(G.specialOf({ cls: cls.id }).what)}</span></span></div>
+      <div class="special-card" style="--sc:${SPECIAL_COL[cls.id] || "#ffd166"};margin-bottom:12px"><span class="si">${ic(G.specialOf({ cls: cls.id }).icon)}</span>${campsOn() ? `<span><small>In camp</small><b>${esc(Camp.PERKS[cls.id]?.what || "")}</b></span>` : `<span><small>Class special</small><b>${esc(G.specialOf({ cls: cls.id }).name)}</b><span>${esc(G.specialOf({ cls: cls.id }).what)}</span></span>`}</div>
     </div>
     <div class="tiles">
       <div class="tile green"><div class="k">${ic("steps")} Today</div><div class="v num">${fmt(x.todaySteps)}<small>steps</small></div></div>
       <div class="tile"><div class="k">${ic("calendar")} This week</div><div class="v num">${fmt(x.weekSteps)}<small>steps</small></div></div>
-      <div class="tile gold"><div class="k">${ic("bolt")} Raid power</div><div class="v">×${(row?.stride ?? 1).toFixed(2)}<small>${row?.title === "top" ? "top walker" : row?.title === "last" ? "dead weight" : "this week"}</small></div></div>
+      <div class="tile gold" ${campsOn() ? "hidden" : ""}><div class="k">${ic("bolt")} Raid power</div><div class="v">×${(row?.stride ?? 1).toFixed(2)}<small>${row?.title === "top" ? "top walker" : row?.title === "last" ? "dead weight" : "this week"}</small></div></div>
       <div class="tile cyan"><div class="k">${ic("refresh")} Steps synced</div><div class="v" style="font-size:16px">${x.synced ? ago(x.synced) : "Never"}</div></div>
     </div>
     <span class="field-label" style="margin-top:14px">Stats</span>
@@ -1984,13 +2049,14 @@ function walletSheet() {
   const P = pendingToday(), w = S.D.wallet + (P.taxed ? P.n : 0), R = G.RULES;
   openSheet(`${sheetHead("Your money")}
     <div class="money">
-      <div class="mrow"><span class="mic">${coin(44)}</span><div class="grow"><b>Efforts</b><span>Every ${fmt(R.stepsPerEffort)} steps you walk is 1 Effort, up to ${R.dailyEffortCap} a day. The Taxman takes a cut each day unless you beat him, except Sundays.</span></div><b class="num">${w < 0 ? "−" + fmt(-w) : fmt(w)}</b></div>
+      <div class="mrow"><span class="mic">${coin(44)}</span><div class="grow"><b>Efforts</b><span>Every ${campsOn() ? 50 : fmt(R.stepsPerEffort)} steps you walk is 1 Effort, ${campsOn() ? "up to 5,000 steps a day. After that it slows down, and stops at 20,000." : `up to ${R.dailyEffortCap} a day. The Taxman takes a cut each day unless you beat him, except Sundays.`}</span></div><b class="num">${w < 0 ? "−" + fmt(-w) : fmt(w)}</b></div>
     </div>
-    ${P.taxed ? `<div class="pendrow">${coin(22)}<span><b>Today's walking goes straight in</b> ${P.steal ? `with the ${Math.round(P.steal * 100)}% you stole on top` : P.rate > 0 ? `after the Taxman's ${Math.round(P.rate * 100)}%` : "with no tax"}. That covers all of today's steps.</span></div>`
+    ${P.taxed ? `<div class="pendrow">${coin(22)}<span><b>Today's walking goes straight in</b>${campsOn() ? "" : " "}${campsOn() ? "" : P.steal ? `with the ${Math.round(P.steal * 100)}% you stole on top` : P.rate > 0 ? `after the Taxman's ${Math.round(P.rate * 100)}%` : "with no tax"}. That covers all of today's steps.</span></div>`
       : P.n ? `<div class="pendrow">${coin(22)}<span><b>+${fmt(P.n)} Effort${P.n === 1 ? "" : "s"} from today's walking</b> so far. Once you've faced the Taxman they go straight in, after his cut.</span></div>` : ""}
     ${w < 0 ? `<p class="small" style="color:#ff9aa3;margin:12px 0 0">You're in debt: your next ${fmt(-w)} Efforts pay it off before you keep any.</p>` : ""}
     ${ledgerPanel()}
-    <button class="btn gold block" style="margin-top:14px" data-tab="shop">${ic("bag")} Spend them in the shop</button>`);
+    ${campsOn() ? `<button class="btn gold block" style="margin-top:14px" data-tab="raid">${ic("camp")} Build something</button>` : ""}
+    <button class="btn ${campsOn() ? "" : "gold"} block" style="margin-top:${campsOn() ? 8 : 14}px" data-tab="shop">${ic("bag")} Spend them in the shop</button>`);
 }
 function squadSheet() {
   const sq = squad();
@@ -2189,21 +2255,26 @@ function promptAccount(force) {
 function viewWelcome() {
   const inv = S.invite;
   $("#app").innerHTML = `<section class="welcome">
-    <div class="wl-hero"><div class="wl-bosses">${portraitImg("boss", "taxman", { w: 260, h: 280, cls: "b1" })}${portraitImg("boss", "autoplay", { w: 220, h: 240, cls: "b2" })}</div>
-      <div class="logo ol">EFFORT</div><p class="tag">Out-walk your mates. Fight the Taxman in the evenings. Raid together on Sunday.</p></div>
+    <div class="wl-hero">${newGame() ? '<canvas class="wl-camp" role="img" aria-label="A camp at dusk: a shed, some watchtowers and a fence"></canvas>' : `<div class="wl-bosses">${portraitImg("boss", "taxman", { w: 260, h: 280, cls: "b1" })}${portraitImg("boss", "autoplay", { w: 220, h: 240, cls: "b2" })}</div>`}
+      <div class="logo ol">EFFORT</div><p class="tag">${newGame() ? "Out-walk your mates. Build a camp. See if it's there in the morning." : "Out-walk your mates. Fight the Taxman in the evenings. Raid together on Sunday."}</p></div>
     ${inv ? `<div class="panel invite"><span class="chip gold">${ic("squad")} You're invited</span><h3 class="ol-sm disp">${esc(inv.name)}</h3><p class="small muted">${inv.members} ${inv.members === 1 ? "player" : "players"} already walking.</p></div>` : ""}
     <section class="panel">
-      <div class="how">
+      ${newGame() ? `<div class="how">
+        <div class="hrow"><span class="hic">${ic("steps")}</span><div><b>Your steps are money</b><span>A 5,000-step day is 100 Efforts. Spend them on fences, towers and a better shed.</span></div></div>
+        <div class="hrow"><span class="hic">${ic("camp")}</span><div><b>10pm: the horde</b><span>It turns up every night, whether you're there or not. Watch it back whenever you like.</span></div></div>
+        <div class="hrow"><span class="hic">${ic("trophy")}</span><div><b>One table for the squad</b><span>Mostly walking, measured against your own usual. A bit of camp, a bit of raiding your mates.</span></div></div>
+      </div>` : `<div class="how">
         <div class="hrow"><span class="hic">${ic("steps")}</span><div><b>Your steps are money</b><span>Every 100 steps is an Effort. Walk more than the squad and you hit harder, earn more and get taxed less.</span></div></div>
         <div class="hrow"><span class="hic">${ic("sword")}</span><div><b>6pm to 11pm: the Taxman</b><span>Five minutes, once a day, except Wednesdays and Sundays. Beat him or he takes his cut.</span></div></div>
         <div class="hrow"><span class="hic">${ic("raid")}</span><div><b>Sunday: the raid</b><span>Five minutes, the whole squad, one boss. The laziest walker gets hunted, and pays the top walker.</span></div></div>
-      </div>
+      </div>`}
     </section>
     <button class="btn gold xl block" data-act="start">${inv ? `Join ${esc(inv.name)}` : "Make my walker"}</button>
     ${inv ? "" : `<form data-form="code" class="row" style="margin-top:12px"><input type="text" name="code" placeholder="Got a squad code?" autocomplete="off" maxlength="6" class="grow code"><button class="btn blue sm">Join</button></form>`}
     ${store.get("lastUser") ? `<button class="btn green block" style="margin-top:12px" data-act="signin-again">${ic("user")} Sign back in as ${esc(store.get("lastUser").name)}</button>` : ""}
     <button class="btn block" style="margin-top:12px" data-act="signin">${ic("user")} ${store.get("lastUser") ? "Someone else: sign in" : "I already play: sign in"}</button>
   </section>`;
+  const cv = $(".wl-camp"); if (cv) CampUI.sketch(cv, Camp.sample(5, 7, "ring"), { mode: "dusk" });
 }
 const QUESTIONS = Walker.QUESTIONS;
 function viewQuiz() {
@@ -2274,11 +2345,13 @@ function viewSetup() {
       ${setupPlat() !== "other" ? `<button class="btn green block" style="margin-top:14px" data-act="check-sync" data-kind="steps">${ic("refresh")} Check it worked</button>
       <p id="sync-status" class="small muted" style="text-align:center;margin:10px 0"></p>` : `<div style="height:14px"></div>`}
       <div class="btn-row"><button class="btn" data-act="setup-next">Do it later</button><button class="btn gold" data-act="setup-next">Next ${ic("arrowRight")}</button></div>`
-    : `<h1 class="ol disp ob-title">Don't miss the Taxman</h1>
+    : `${newGame() ? `<h1 class="ol disp ob-title">Two pings a day</h1>
+      <p class="muted">8am: how last night went. 9pm: an hour till the horde. Turn them off any time.</p>
+      ${pushBlock()}` : `<h1 class="ol disp ob-title">Don't miss the Taxman</h1>
       <p class="muted">The Taxman's in from 6 to 11pm (not Wednesdays or Sundays), and the raid's Sunday 6 to 11pm. We'll ping you at 6, and at 9 if you haven't fought him.</p>
       ${pushBlock()}
       <span class="field-label">Or put them in your calendar</span>
-      ${reminderButtons()}
+      ${reminderButtons()}`}
       <span class="field-label">So you can't get locked out</span>
       <div class="meths">${signinMethods()}</div>
       <p class="small faint" style="margin:14px 0">Tip: add Effort to your home screen (Share → Add to Home Screen on iPhone, ⋮ → Add to Home screen on Android) so it opens like an app.</p>
@@ -3541,6 +3614,7 @@ document.addEventListener("click", async (e) => {
     case "app-update-later": store.set("appUpdateLater", Date.now()); S.appUpdate = false; render(); break;
     case "native-steps": natOr("connectSteps"); break;
     case "native-scroll": natOr("connectScroll"); break;
+    case "native-battery": natOr("fixBattery"); break;
     case "native-reminders-on": natOr("reminders", true); break;
     case "native-reminders-off": natOr("reminders", false); break;
     case "native-test": if (nat("testReminder")) toast("Sent. Check your notifications"); break;
@@ -3578,7 +3652,7 @@ document.addEventListener("click", async (e) => {
     case "share-invite": { const sq = squad(); share(`Join ${sq.name} on Effort. Out-walk us or pay up.`, `${APP_URL}?g=${sq.code}`); break; }
     case "leave": {
       const sq = squad();
-      if (!confirm(`Leave ${sq.name}? You'll miss the raids and the weekly table until you join a squad.`)) return;
+      if (!confirm(`Leave ${sq.name}? You'll be off the ${campsOn() ? "clan" : "weekly"} table${campsOn() ? "" : " and out of the raids"} until you join a squad.`)) return;
       try { await call("leave", { token: S.token, code: sq.code }); await load(); render(); toast(`You left ${sq.name}`); } catch (err) { toast(err.message); }
       break;
     }
@@ -3639,17 +3713,20 @@ document.addEventListener("visibilitychange", () => {
 });
 
 // ---------- updates ----------
-// Every deploy changes app.js's ETag. Home-screen apps can sit open for days, so check when the app comes
+// A deploy changes the ETag of whatever it touched. Home-screen apps can sit open for days, so check when the app comes
 // back to the front and every few minutes, and reload into the new version when nothing's in progress.
 let releaseTag = null, updateReady = false;
+async function siteTag() {
+  const tags = await Promise.all(["app.js", "game.js", "camp.js", "camp-ui.js", "fitness.js"].map(async (f) => { const r = await fetch(f, { method: "HEAD", cache: "no-store" }); return r.ok && (r.headers.get("etag") || r.headers.get("last-modified")); }));
+  return tags.every(Boolean) ? tags.join() : null;
+}
 // A new version is on the site: load it the next time the game goes into the background (switching apps,
 // locking the phone), or straight away when it's just been reopened. Never during a fight or with a sheet open.
-const updateSafe = () => updateReady && ["main", "welcome"].includes(S.view) && !V.tax && !V.raid && $("#sheet").hidden;
+const updateSafe = () => updateReady && ["main", "welcome"].includes(S.view) && !V.tax && !V.raid && !window.CampUI?.busy() && $("#sheet").hidden;
 async function checkForUpdate(reopened = false) {
   if (location.protocol !== "https:") return;
   try {
-    const res = await fetch("app.js", { method: "HEAD", cache: "no-store" });
-    const tag = res.headers.get("etag") || res.headers.get("last-modified");
+    const tag = await siteTag();
     if (!tag) return;
     if (!releaseTag) { releaseTag = tag; return; }
     if (tag !== releaseTag) updateReady = true;
@@ -3663,8 +3740,7 @@ async function checkUpdatesNow(btn) {
   btn.disabled = true; btn.innerHTML = `${ic("refresh")} Checking…`;
   let web = false;
   try {
-    const res = await fetch("app.js", { method: "HEAD", cache: "no-store" });
-    const tag = res.headers.get("etag") || res.headers.get("last-modified");
+    const tag = await siteTag();
     web = updateReady || !!(tag && releaseTag && tag !== releaseTag);
   } catch { /* offline */ }
   if (web) {

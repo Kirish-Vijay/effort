@@ -7,16 +7,20 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.StepsRecord
+import androidx.health.connect.client.request.AggregateGroupByPeriodRequest
 import androidx.health.connect.client.request.AggregateRequest
 import androidx.health.connect.client.time.TimeRangeFilter
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import kotlinx.coroutines.Dispatchers
@@ -26,17 +30,23 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 import java.time.LocalDate
+import java.time.Period
 import java.time.ZoneId
 import java.util.concurrent.TimeUnit
 
 class Unlinked : IllegalStateException("Your account link expired. Sign in to Effort again")
 
 // Sends the player's steps (from Health Connect) and short-video minutes (from Android's usage
-// stats) to their Effort account: today's and yesterday's, so the last part of a day isn't lost.
+// stats) to their Effort account. Every sync goes back to the last day the server confirmed (at least a week, at most
+// the 30 days Health Connect lets an app see), so however long a phone's been quiet, its missing days fill in.
 object Sync {
     const val APP_URL = "https://effort-game.vercel.app/"
     private const val API = "https://nfsogyreyownlchwdnff.supabase.co/functions/v1/effort"
     private const val WORK = "effort-steps"
+    private const val NUDGE = "effort-steps-now"
+    private const val RESEND_DAYS = 7L
+    private const val MAX_DAYS = 29L // Health Connect shows an app 30 days: today and 29 before it
+    private const val STRIKES = 3    // "unknown account" answers in a row before the app stops trying
     val STEPS = HealthPermission.getReadPermission(StepsRecord::class)
     // Background reading lets the sync carry on with the app closed.
     val PERMISSIONS = setOf(STEPS, HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND)
@@ -49,7 +59,16 @@ object Sync {
 
     fun prefs(c: Context) = c.getSharedPreferences("effort", Context.MODE_PRIVATE)
     fun token(c: Context): String? = prefs(c).getString("token", null)
-    fun setToken(c: Context, t: String?) = prefs(c).edit().apply { if (t.isNullOrBlank()) remove("token") else putString("token", t) }.apply()
+    fun setToken(c: Context, t: String?) = prefs(c).edit().apply {
+        // A different account hasn't had any of this phone's days yet.
+        if (!t.isNullOrBlank() && t != prefs(c).getString("sentFor", null)) {
+            remove("sentTo"); putString("sentFor", t)
+            // They haven't said yes to sharing this phone's health readings either.
+            listOf("healthOn", "healthTo", "healthAt", "healthPerms", "lastHealthError").forEach(::remove)
+        }
+        if (t.isNullOrBlank()) remove("token") else putString("token", t)
+        remove("strikes")
+    }.apply()
 
     // Every 15 minutes (Android's shortest), whenever there's a connection.
     fun schedule(c: Context) {
@@ -58,6 +77,21 @@ object Sync {
             .build()
         WorkManager.getInstance(c).enqueueUniquePeriodicWork(WORK, ExistingPeriodicWorkPolicy.UPDATE, req)
     }
+
+    // One sync as soon as there's a connection, for moments the phone hands us (a restart, an update, a reminder).
+    fun nudge(c: Context) {
+        if (token(c) == null) return
+        val req = OneTimeWorkRequestBuilder<SyncWorker>()
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).build()
+        WorkManager.getInstance(c).enqueueUniqueWork(NUDGE, ExistingWorkPolicy.KEEP, req)
+    }
+
+    // Many phones stop background apps to save battery. This is whether Effort's been let off that.
+    fun batteryFree(c: Context) = c.getSystemService(PowerManager::class.java).isIgnoringBatteryOptimizations(c.packageName)
+
+    suspend fun backgroundAllowed(c: Context) =
+        HealthConnectClient.getSdkStatus(c) == HealthConnectClient.SDK_AVAILABLE &&
+            HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND in HealthConnectClient.getOrCreate(c).permissionController.getGrantedPermissions()
 
     suspend fun stepsAllowed(c: Context) =
         HealthConnectClient.getSdkStatus(c) == HealthConnectClient.SDK_AVAILABLE &&
@@ -83,13 +117,10 @@ object Sync {
         var todaySteps = -1L
         try {
             if (stepsAllowed(c)) {
-                val client = HealthConnectClient.getOrCreate(c)
-                for (day in listOf(today.minusDays(1), today)) {
-                    // Health Connect's total, exactly: the server keeps the highest it's been sent for each day.
-                    val steps = stepsOn(client, day)
-                    log(token, day, steps)
-                    if (day == today) todaySteps = steps
-                }
+                val days = daysSince(HealthConnectClient.getOrCreate(c), from(c, today), today)
+                todaySteps = days[today] ?: 0L
+                sendDays(c, token, days)
+                prefs(c).edit().putString("sentTo", today.toString()).apply()
             }
             if (scrollAllowed(c)) {
                 // Yesterday first, then today, so today's call leaves the source marked as automatic.
@@ -98,11 +129,46 @@ object Sync {
             }
             try { chatPings(c, token) } catch (e: Unlinked) { throw e } catch (e: Exception) { /* next time */ }
         } catch (e: Unlinked) {
-            setToken(c, null) // the account is gone: stop syncing until they sign in again
+            // The account may be gone, or the server may have slipped once: only stop after several in a row.
+            val n = prefs(c).getInt("strikes", 0) + 1
+            if (n >= STRIKES) setToken(c, null) else prefs(c).edit().putInt("strikes", n).apply()
             throw e
         }
-        prefs(c).edit().putLong("syncedAt", System.currentTimeMillis()).putLong("syncedSteps", todaySteps).apply()
+        prefs(c).edit().remove("strikes").putLong("syncedAt", System.currentTimeMillis()).putLong("syncedSteps", todaySteps).apply()
         return todaySteps
+    }
+
+    // The first day to send: the last one confirmed, but at least a week back and never past what Health Connect shows.
+    // Health readings keep their own place ("healthTo").
+    fun from(c: Context, today: LocalDate, key: String = "sentTo"): LocalDate {
+        val sent = try { prefs(c).getString(key, null)?.let(LocalDate::parse) } catch (e: Exception) { null }
+        val oldest = today.minusDays(MAX_DAYS)
+        return when {
+            sent == null || sent.isBefore(oldest) -> oldest
+            sent.isAfter(today.minusDays(RESEND_DAYS)) -> today.minusDays(RESEND_DAYS)
+            else -> sent
+        }
+    }
+
+    // Each day's total, merged across the phone and any watch, in one request (Health Connect limits background reads).
+    // Past days with nothing recorded are left out: no data isn't the same as no steps.
+    private suspend fun daysSince(client: HealthConnectClient, from: LocalDate, today: LocalDate): Map<LocalDate, Long> {
+        val rows = client.aggregateGroupByPeriod(AggregateGroupByPeriodRequest(
+            setOf(StepsRecord.COUNT_TOTAL), TimeRangeFilter.between(from.atStartOfDay(), today.plusDays(1).atStartOfDay()), Period.ofDays(1),
+        ))
+        val out = LinkedHashMap<LocalDate, Long>()
+        for (r in rows) r.result[StepsRecord.COUNT_TOTAL]?.takeIf { it > 0 }?.let { out[r.startTime.toLocalDate()] = it }
+        out.putIfAbsent(today, 0L)
+        return out
+    }
+
+    // The days, plus how syncing is set up on this phone, so a quiet one can be explained.
+    private suspend fun sendDays(c: Context, token: String, days: Map<LocalDate, Long>) {
+        val info = JSONObject().put("android", Build.VERSION.SDK_INT).put("app", c.packageManager.getPackageInfo(c.packageName, 0).versionName)
+            .put("background", backgroundAllowed(c)).put("battery", batteryFree(c))
+        if (Build.VERSION.SDK_INT >= 28) info.put("bucket", c.getSystemService(UsageStatsManager::class.java).appStandbyBucket)
+        if (Build.VERSION.SDK_INT >= 30) info.put("unused", !c.packageManager.isAutoRevokeWhitelisted) // Android may drop its permissions
+        post("days", JSONObject().put("token", token).put("days", JSONObject().apply { days.forEach { (d, n) -> put(d.toString(), n) } }).put("info", info))
     }
 
     private suspend fun stepsOn(client: HealthConnectClient, day: LocalDate): Long =
@@ -111,11 +177,12 @@ object Sync {
     // Today's total in Health Connect, for the live count while the app's open.
     suspend fun todaySteps(c: Context): Long = stepsOn(HealthConnectClient.getOrCreate(c), LocalDate.now())
 
-    // Sends today's live count (Health Connect's total while the app's open).
-    suspend fun logToday(c: Context, steps: Long) {
+    // Sends the live count (Health Connect's total while the app's open) for the day it was read on: closing the app just
+    // after midnight mustn't put yesterday's steps on today.
+    suspend fun logLive(c: Context, day: LocalDate, steps: Long) {
         val token = token(c) ?: return
-        log(token, LocalDate.now(), steps)
-        prefs(c).edit().putLong("syncedAt", System.currentTimeMillis()).putLong("syncedSteps", steps).apply()
+        log(token, day, steps)
+        if (day == LocalDate.now()) prefs(c).edit().putLong("syncedAt", System.currentTimeMillis()).putLong("syncedSteps", steps).apply()
     }
 
     private suspend fun log(token: String, day: LocalDate, steps: Long) =
@@ -158,7 +225,7 @@ object Sync {
         prefs(c).edit().putLong("chatSeen", r.optLong("latest", seen)).apply()
     }
 
-    private suspend fun postJson(path: String, body: JSONObject): JSONObject = withContext(Dispatchers.IO) {
+    suspend fun postJson(path: String, body: JSONObject): JSONObject = withContext(Dispatchers.IO) {
         val conn = URL("$API/$path").openConnection() as HttpURLConnection
         try {
             conn.connectTimeout = 15000

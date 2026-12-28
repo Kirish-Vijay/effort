@@ -9,7 +9,7 @@ import java.time.LocalDate
 // but it counts a little more than Samsung Health or Fit do, so the app ran ahead of the phone and then dropped back.
 // Within a day the number only goes up: a health app rewriting its records can briefly report less.
 class Live(private val c: Context, private val onSteps: (Long) -> Unit) {
-    private var day = LocalDate.now()
+    var day: LocalDate = LocalDate.now(); private set
     var steps = -1L; private set
 
     // Kept so the screen code reads the same; there's no sensor to start or ask about any more.

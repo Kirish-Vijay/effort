@@ -1,4 +1,5 @@
-// Effort push notifications: 6pm, when the Taxman's in (on Sunday he's off, so it's the raid lobby opening), and
+// Effort push notifications. Squads whose camps are open (Last Light): 8am, how the night went; 9pm, an hour till the
+// horde. Squads still on the old game: 6pm, when the Taxman's in (on Sunday he's off, so it's the raid lobby opening), and
 // 9pm to anyone who hasn't fought him yet, with two hours left (on Sunday, anyone whose squad hasn't raided yet).
 // Nothing in between, and a ping that can't arrive within 15 minutes is dropped, so nobody hears about a fight
 // after it's over.
@@ -6,7 +7,7 @@
 //   POST /subscribe    {token, sub}       this phone wants notifications
 //   POST /unsubscribe  {token, endpoint}  this phone doesn't
 //   POST /test         {token}            send yourself one now
-//   POST /tick         pg_cron calls this on the hour and half hour; it pings everyone whose local time is 6pm or 9pm
+//   POST /tick         pg_cron calls this on the hour and half hour; it pings everyone whose local time is one of theirs
 //   POST /mention      {ids, title, body}  the effort function, when a chat message @mentions people (or @everyone)
 import { createClient } from "npm:@supabase/supabase-js@2.45.4";
 import webpush from "npm:web-push@3.6.7";
@@ -134,6 +135,25 @@ async function evening(players: Any[], now: number, late: boolean) {
   });
 }
 
+// Who has a camp: everyone in a squad whose camps are open, and people without a squad once RULES.campsFrom has come.
+async function campers(ids: string[], now: number) {
+  const G = await rules(), today = local(now, SQUAD_TZ).day;
+  const { data } = await db.from("memberships").select("player_id, group_id, groups(camp_from)").in("player_id", ids);
+  const out = new Map<string, string>();
+  for (const id of ids) { const m = data?.find((r: Any) => r.player_id === id), from = m ? m.groups?.camp_from : G.RULES.campsFrom; if (G.Camp && from && today >= from) out.set(id, m?.group_id ?? id); }
+  return out;
+}
+// Last Light's two pings. In the morning, only if there's a night they haven't watched yet.
+async function campPings(players: Any[], squadOf: Map<string, string>, now: number, late: boolean) {
+  const C = (await rules()).Camp, day = local(now, SQUAD_TZ).day, tw = C.twistFor(mondayOf(day)), SIDES = ["north", "east", "south", "west"];
+  if (late) return players.map((p) => ({ player: p, msg: { title: "The horde's here at 10", body: `${tw.id === "oneway" ? `They're all coming from the ${SIDES[C.sideFor(squadOf.get(p.id), day)]}.` : `${tw.name}. ${tw.what}`} An hour to fix that wall.`, tag: "camp", url: APP } }));
+  const { data } = await db.from("camp_nights").select("player_id,kept,hq,pay,seen_at").in("player_id", players.map((p) => p.id)).eq("day", addDays(day, -1));
+  return players.map((p) => {
+    const n = data?.find((r: Any) => r.player_id === p.id);
+    return { player: p, msg: !n || n.seen_at ? null : { title: !n.hq ? "They got the HQ" : n.kept >= 100 ? "Not a scratch" : "Camp held", body: `${n.kept}% still standing.${n.pay ? ` The allotments paid ${n.pay}.` : ""} It's all been repaired. Watch it back.`, tag: "camp", url: APP } };
+  });
+}
+
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
   const action = new URL(req.url).pathname.split("/").filter(Boolean).pop();
@@ -169,7 +189,7 @@ Deno.serve(async (req) => {
         if (error) return fail("One test a minute");
         const { data: subs } = await db.from("push_subs").select("*").eq("player_id", p.id);
         if (!subs?.length) return fail("This phone isn't signed up for notifications");
-        const sent = await sendTo(subs, { title: "Notifications are on", body: "A ping at 6pm when the Taxman's in, and at 9pm if you haven't fought him yet.", tag: "test", url: APP });
+        const sent = await sendTo(subs, { title: "Notifications are on", body: (await campers([p.id], Date.now())).size ? "8am for how last night went, 9pm for an hour till the horde." : "A ping at 6pm when the Taxman's in, and at 9pm if you haven't fought him yet.", tag: "test", url: APP });
         return sent ? json({ ok: true, sent }) : fail("Couldn't reach your phone. Try turning notifications off and on again.");
       }
 
@@ -178,11 +198,12 @@ Deno.serve(async (req) => {
         if (!cfg || req.headers.get("x-cron-key") !== cfg.value) return fail("Not allowed", 403);
         const now = Date.now();
         const { data: subs } = await db.from("push_subs").select("endpoint,p256dh,auth,player_id,players(id,name,tz,scroll_source)");
-        // 6pm (the Taxman's in) and 9pm (two hours left), each within the first quarter of the hour.
+        const camp = await campers([...new Set(((subs ?? []) as Any[]).map((s) => s.player_id as string))], now);
+        // 6pm (the Taxman's in; for camps, 8am) and 9pm, each within the first quarter of the hour.
         const due = { soon: new Map<string, Any>(), missed: new Map<string, Any>() };
         for (const s of (subs ?? []) as Any[]) {
           const L = local(now, s.players?.tz || SQUAD_TZ);
-          const kind = L.hour === 18 && L.minute < 15 ? "soon" : L.hour === 21 && L.minute < 15 ? "missed" : null;
+          const kind = L.hour === (camp.has(s.player_id) ? 8 : 18) && L.minute < 15 ? "soon" : L.hour === 21 && L.minute < 15 ? "missed" : null;
           if (!kind) continue;
           const m = due[kind];
           if (!m.has(s.player_id)) m.set(s.player_id, { player: s.players, day: L.day, subs: [] });
@@ -191,14 +212,15 @@ Deno.serve(async (req) => {
         // The 9pm one is only for people who haven't fought today.
         if (due.missed.size) {
           const { data: fought } = await db.from("tax_fights").select("player_id,day").in("player_id", [...due.missed.keys()]);
-          for (const f of fought ?? []) if (due.missed.get(f.player_id)?.day === f.day) due.missed.delete(f.player_id);
+          for (const f of fought ?? []) if (!camp.has(f.player_id) && due.missed.get(f.player_id)?.day === f.day) due.missed.delete(f.player_id);
         }
         let sent = 0, count = 0;
         for (const kind of ["soon", "missed"] as const) {
           const m = due[kind];
           if (!m.size) continue;
           count += m.size;
-          for (const { player, msg } of await evening([...m.values()].map((x) => x.player), now, kind === "missed")) {
+          const all = [...m.values()].map((x) => x.player), mine = all.filter((p) => camp.has(p.id)), rest = all.filter((p) => !camp.has(p.id)), late = kind === "missed";
+          for (const { player, msg } of [...(mine.length ? await campPings(mine, camp, now, late) : []), ...(rest.length ? await evening(rest, now, late) : [])]) {
             if (!msg) continue;
             const x = m.get(player.id);
             // Once each a day, however often the timer fires.
