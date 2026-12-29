@@ -94,6 +94,6 @@ test("the week closes once, at Monday noon, and last place gets a crate", async 
 });
 test("squad mates can look, strangers can't", async () => {
   const r = await S.call("camp_view", { id: S.ids[1] }); assert.ok(r.ok); assert.equal(r.name, "Bea"); assert.ok(!JSON.stringify(r).includes("tok2"));
-  await Q("insert into players (token, name) values ('stranger', 'Zed')"); assert.equal((await S.call("camp_view", { id: S.ids[1] }, "stranger")).status, 409);
+  await Q("insert into players (token, name) values ('stranger', 'Zed')"); assert.equal((await S.call("camp_view", { id: S.ids[1] }, "stranger")).status, 404);
   assert.equal((await S.call("camp_view", { id: (await Q("select id from players where token = 'stranger'"))[0].id })).status, 404);
 });

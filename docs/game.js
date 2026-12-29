@@ -119,7 +119,7 @@ const DEFAULT_RULES = {
   trackSteps: 30000,        // the season track: a tier for every 30,000 of your own steps…
   trackTiers: 20,           // …up to 20
   chapterReward: 30,        // Efforts for reading each story chapter
-  campsFrom: null,          // Last Light: the day camps open for people without a squad, and what the welcome screen describes. Squads go by groups.camp_from
+  campsFrom: "2027-01-04",  // Last Light: the day camps open for people without a squad, and what the welcome screen describes. Squads go by groups.camp_from, which a new squad gets from this
   bountyReward: 25,         // Efforts each for every weekly squad bounty
   triviaSeconds: 25,
   triviaFailShare: 2 / 3,   // when someone dies everyone gets one question; 2/3 of the squad wrong = paralysed

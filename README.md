@@ -31,7 +31,7 @@ Out-walk your mates. A step-counting game for friend squads: steps are money, a 
 
 - `docs/camp.js` holds every rule and the battle itself. The server and the phone run the same file, so a night replays exactly as it was scored. `docs/camp-art.js` draws it, `docs/camp-ui.js` is the screens, `supabase/functions/effort/camp_api.ts` is the server. Design: `plan/2026-12-28-last-light-design.md`.
 - A squad plays Last Light from `groups.camp_from` (a Monday). While it's empty they stay on the Taxman and the raids. People without a squad, and the welcome screen, go by `RULES.campsFrom` in `docs/game.js`.
-- To switch a squad: `update groups set camp_from = '<a Monday>' where code = '<code>'`. For new squads too: `alter table groups alter column camp_from set default '<that Monday>'`, and set `RULES.campsFrom` to match.
+- To switch a squad: `update groups set camp_from = '<a Monday>' where code = '<code>'`. The first squad and `RULES.campsFrom` are both set to 4 January 2027. New squads get theirs from `RULES.campsFrom`, or that week's Monday if it's passed. Don't give the column a default: a squad dated before it existed would be scored for those weeks.
 - The horde runs from the scheduled job in `20261231_camp_night_job.sql`. If it's ever missed, the last three nights are run when someone opens the app.
 - `docs/fitness.js` and `supabase/functions/effort/fitness.ts` are the Fitness tab. Health readings are only stored after the player agrees, only they can see them, and "Stop and delete them" on that tab removes them.
 - Try it safely: the Lab's Camp tab is a practice camp kept on the phone. `cd dev && npm install && node server.mjs` runs the whole app with a made-up squad on http://localhost:5181/?me=tok1.

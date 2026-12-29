@@ -18,6 +18,7 @@
 //   POST /game, /tax_start, /tax_finish, /raid_join, /raid_sync, /raid_finish, /buy, /upgrade, /equip: the game, see game_api.ts
 import { createClient } from "npm:@supabase/supabase-js@2.45.4";
 import { gameRoute, runNights } from "./game_api.ts";
+import { rules } from "./rules.ts";
 import { fitnessRoute } from "./fitness.ts";
 import { cleanInfo, parseDays, shouldSave, wholeDays } from "./sync.ts";
 
@@ -398,9 +399,11 @@ Deno.serve(async (req) => {
         if (!player) return fail("Unknown token", 401);
         const name = clip(body.name, 40);
         if (!name) return fail("Give your squad a name");
-        // Someone who's already got a camp keeps playing with it: their new squad starts on Last Light too.
-        const { data: camp } = await db.from("camps").select("player_id").eq("player_id", player.id).maybeSingle();
-        const { data: g, error } = await db.from("groups").insert({ name, code: randomString(6, CODE_CHARS), admin_key: randomString(10), ...(camp ? { camp_from: thisMonday() } : {}) }).select().single();
+        // A new squad opens its camps on the day the rules say, or this Monday if that's been: never earlier, or it'd be
+        // scored for weeks before it existed. Someone who's already got a camp keeps playing with it either way.
+        const { data: camp } = await db.from("camps").select("player_id").eq("player_id", player.id).maybeSingle(), opens = (await rules()).RULES.campsFrom;
+        const camp_from = opens && !camp ? [opens, thisMonday()].sort().pop() : camp ? thisMonday() : null;
+        const { data: g, error } = await db.from("groups").insert({ name, code: randomString(6, CODE_CHARS), admin_key: randomString(10), camp_from }).select().single();
         if (error) throw error;
         await db.from("memberships").delete().eq("player_id", player.id);
         const { error: e2 } = await db.from("memberships").insert({ player_id: player.id, group_id: g.id });

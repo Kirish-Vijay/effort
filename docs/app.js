@@ -1872,7 +1872,7 @@ function tabMe() {
     </section>
     <section class="panel">
       <div class="ptitle"><span class="ic-badge blue">${ic("phone")}</span><h2 class="ol-sm">Scrolling</h2><span class="side chip ${S.D.today.scrollLinked ? "green" : "red"}">${S.D.today.scrollLinked ? `${S.D.today.scroll ?? 0} min today` : "Not linked"}</span></div>
-      <p class="small muted" style="margin:0 0 10px">${G.scrollBudget(S.D.today.steps)} min free today. ${campsOn() ? "Stay inside it and tonight's horde is a tenth smaller." : `Over that, the Taxman takes more.${S.D.today.scrollLinked ? "" : ` <b>Not linked: counts as ${G.RULES.unlinkedOverMin} min over.</b>`}`}</p>
+      <p class="small muted" style="margin:0 0 10px">${G.scrollBudget(S.D.today.steps)} min free today. ${campsOn() ? (S.D.today.scrollLinked ? "Stay inside it and tonight's horde is a tenth smaller." : "Link your apps and stay inside it, and the horde's a tenth smaller.") : `Over that, the Taxman takes more.${S.D.today.scrollLinked ? "" : ` <b>Not linked: counts as ${G.RULES.unlinkedOverMin} min over.</b>`}`}</p>
       <div class="btn-row"><button class="btn sm blue" data-act="setup-scroll">${ic("refresh")} ${S.D.today.scrollLinked ? "Tracking setup" : "Link my apps"}</button></div>
     </section>
     ${wardrobePanel()}
